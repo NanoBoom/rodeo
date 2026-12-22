@@ -9,12 +9,13 @@ use crate::api::backend::ViewBackend;
 use crate::api::hc_ops::{
     ApiErr, SpawnPaneSpec, WorkspaceBuildCtx, build_pane_info, build_tab_info,
     build_workspace_info, canonical_id, connect_hc, doc_edit_cas, fresh_ids, gc_workspace_meta,
-    hc_address, load_doc, load_meta, load_terminals, space_cwd, spawn_pane_terminal,
-    workspace_worktree_info,
+    hc_address, load_doc, load_meta, load_terminals, resolve_local_path, space_cwd,
+    spawn_pane_terminal, workspace_worktree_info,
 };
 use crate::api::metadata::now_ms;
 use crate::api::schema::WorktreeInfo;
 use crate::api::{ArgCursor, ArgItem, CliContext, CliOutcome, ViewMutation, err};
+use crate::terminal_env;
 use crate::worktree as wt;
 
 const HELP: &str = "usage:
@@ -49,14 +50,16 @@ pub async fn handle(ctx: &CliContext, args: &[String]) -> CliOutcome {
     }
 }
 
-fn canonicalize_local_path(ctx: &CliContext, raw: &str) -> String {
-    let trimmed = raw.trim_end_matches('/');
-    if ctx.machine.is_none()
-        && let Ok(canon) = std::fs::canonicalize(raw)
-    {
-        return canon.to_string_lossy().into_owned();
+fn normalize_match_path(ctx: &CliContext, raw: &str, remote_home: &str) -> String {
+    if ctx.machine.is_none() {
+        let resolved = resolve_local_path(ctx, raw);
+        return std::fs::canonicalize(&resolved)
+            .map(|canon| canon.to_string_lossy().into_owned())
+            .unwrap_or(resolved);
     }
-    trimmed.to_owned()
+    terminal_env::expand(raw, remote_home)
+        .trim_end_matches('/')
+        .to_owned()
 }
 
 fn validate_remote_path(ctx: &CliContext, path: &str) -> Result<(), String> {
@@ -97,10 +100,19 @@ async fn resolve_source(
             (Some(ws_id), cwd)
         }
         (None, Some(path)) => {
-            if let Err(msg) = validate_remote_path(ctx, path) {
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                return Err(ApiErr::new(err::INVALID_ARGUMENT, "--cwd cannot be empty"));
+            }
+            if let Err(msg) = validate_remote_path(ctx, trimmed) {
                 return Err(ApiErr::new(err::INVALID_ARGUMENT, msg));
             }
-            (None, path.to_owned())
+            let resolved = if ctx.machine.is_none() {
+                resolve_local_path(ctx, trimmed)
+            } else {
+                trimmed.to_owned()
+            };
+            (None, resolved)
         }
         (None, None) => {
             let cwd = if ctx.machine.is_none() {
@@ -414,10 +426,11 @@ async fn create(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         return CliOutcome::UsageError(msg);
     }
     if let Some(p) = &path {
-        if let Err(msg) = wt::validate_git_arg("--path", p) {
+        let trimmed = p.trim();
+        if let Err(msg) = wt::validate_git_arg("--path", trimmed) {
             return CliOutcome::UsageError(msg);
         }
-        if let Err(msg) = validate_remote_path(ctx, p) {
+        if let Err(msg) = validate_remote_path(ctx, trimmed) {
             return CliOutcome::UsageError(msg);
         }
     }
@@ -451,10 +464,14 @@ async fn create(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX));
     let branch_name = branch.unwrap_or_else(|| wt::generated_branch(seed));
-    let checkout_path = path.unwrap_or_else(|| {
-        let root = wt::worktree_root(&ctx.config.worktrees.directory, &repo.home);
-        wt::checkout_path(&root, repo.name(), &branch_name)
-    });
+    let checkout_path = match path {
+        Some(p) if ctx.machine.is_none() => resolve_local_path(ctx, p.trim()),
+        Some(p) => terminal_env::expand(p.trim(), &repo.home),
+        None => {
+            let root = wt::worktree_root(&ctx.config.worktrees.directory, &repo.home);
+            wt::checkout_path(&root, repo.name(), &branch_name)
+        }
+    };
 
     let exec = match client
         .exec(&wt::add_params(
@@ -711,7 +728,7 @@ async fn open(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         return CliOutcome::UsageError("specify exactly one of --path or --branch".into());
     }
     if let Some(p) = path
-        && let Err(msg) = validate_remote_path(ctx, p)
+        && let Err(msg) = validate_remote_path(ctx, p.trim())
     {
         return CliOutcome::UsageError(msg);
     }
@@ -740,10 +757,10 @@ async fn open(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         )
         .into_outcome(id);
     }
-    let norm_path = path.map(|p| canonicalize_local_path(ctx, p));
+    let norm_path = path.map(|p| normalize_match_path(ctx, p, &repo.home));
     let Some(checkout) = repo.checkouts.iter().find(|c| {
         if let Some(p) = &norm_path {
-            let cp = canonicalize_local_path(ctx, &c.path);
+            let cp = normalize_match_path(ctx, &c.path, &repo.home);
             &cp == p || c.path.trim_end_matches('/') == p.trim_end_matches('/')
         } else {
             c.branch.as_deref() == branch

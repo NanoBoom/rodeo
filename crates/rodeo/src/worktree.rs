@@ -10,13 +10,23 @@ const NOUNS: [&str; 8] = [
     "river", "cloud", "field", "forest", "harbor", "meadow", "stone", "valley",
 ];
 
-pub const LOOK_SCRIPT: &str = r#"cd "$1" 2>/dev/null || exit 3
+pub const LOOK_SCRIPT: &str = r#"dir=$1
+case "$dir" in
+  "~") dir=$HOME ;;
+  "~/"*) dir="$HOME/${dir#??}" ;;
+esac
+cd "$dir" 2>/dev/null || exit 3
 printf '%s\n' "$HOME"
 git rev-parse --show-toplevel || exit 4
 git rev-parse --path-format=absolute --git-common-dir || exit 4
 git worktree list --porcelain"#;
 
-pub const LOOK_TRUSTED_SCRIPT: &str = r#"cd "$1" 2>/dev/null || exit 3
+pub const LOOK_TRUSTED_SCRIPT: &str = r#"dir=$1
+case "$dir" in
+  "~") dir=$HOME ;;
+  "~/"*) dir="$HOME/${dir#??}" ;;
+esac
+cd "$dir" 2>/dev/null || exit 3
 printf '%s\n' "$HOME"
 top=$(git -c safe.directory='*' rev-parse --show-toplevel) || exit 4
 printf '%s\n' "$top"
@@ -411,5 +421,71 @@ mod tests {
             "fatal: '/wt' contains modified or untracked files, use --force to delete it"
         ));
         assert!(!is_force_needed("fatal: unknown error"));
+    }
+
+    #[test]
+    fn look_scripts_expand_tilde_in_posix_sh() {
+        let base = std::env::temp_dir().join(format!(
+            "rodeo-look-tilde-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .arg(&repo)
+            .status()
+            .expect("git init");
+        assert!(status.success());
+
+        let canonical_repo = std::fs::canonicalize(&repo).unwrap();
+        let canonical_home = std::fs::canonicalize(&base).unwrap();
+
+        for (label, script) in [
+            ("LOOK_SCRIPT", LOOK_SCRIPT),
+            ("LOOK_TRUSTED_SCRIPT", LOOK_TRUSTED_SCRIPT),
+        ] {
+            for target in ["~/repo", "~"] {
+                let mut cmd = std::process::Command::new("/bin/sh");
+                cmd.args(["-c", script, "sh", target])
+                    .env("HOME", &base)
+                    .env("LC_ALL", "C");
+                let out = cmd.output().expect("sh runs");
+                if target == "~/repo" {
+                    assert!(
+                        out.status.success(),
+                        "{label} {target} failed: {:?}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    let parsed =
+                        parse_look(&String::from_utf8_lossy(&out.stdout)).expect("parse_look");
+                    assert_eq!(std::path::PathBuf::from(&parsed.home), base);
+                    assert_eq!(std::fs::canonicalize(&parsed.top).unwrap(), canonical_repo);
+                    assert_eq!(std::fs::canonicalize(&parsed.main).unwrap(), canonical_repo);
+                } else {
+                    // "~" is not a git repo, so cd succeeds and git rev-parse exits 4 (not 3).
+                    assert_eq!(
+                        out.status.code(),
+                        Some(4),
+                        "{label} {target} expected exit 4 after cd $HOME, got {:?}, stdout={:?}",
+                        out.status.code(),
+                        String::from_utf8_lossy(&out.stdout)
+                    );
+                    let first_line = String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_owned();
+                    assert_eq!(std::fs::canonicalize(&first_line).unwrap(), canonical_home);
+                }
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

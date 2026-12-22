@@ -353,3 +353,155 @@ async fn concurrent_cli_metadata_and_tab_creates_preserve_all_updates() {
     let rerr: serde_json::Value = serde_json::from_slice(&remote.stderr).unwrap();
     assert_eq!(rerr["error"]["code"], "machine_unavailable");
 }
+
+#[tokio::test]
+async fn relative_and_tilde_cwd_and_path_across_cli_commands() {
+    let core = TestCore::start().await;
+    let home = core.root().to_path_buf();
+    let repo = home.join("relrepo");
+    let sub = repo.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    git(&core, &repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("f.txt"), "ok\n").unwrap();
+    git(&core, &repo, &["add", "."]);
+    git(&core, &repo, &["commit", "-qm", "init"]);
+
+    let canon_repo = std::fs::canonicalize(&repo).unwrap();
+    let canon_sub = std::fs::canonicalize(&sub).unwrap();
+    let wt_rel = home.join("wt-rel");
+
+    let run_in_repo = |args: &[&str]| -> Output {
+        core.command(BIN)
+            .current_dir(&repo)
+            .env("HOME", &home)
+            .args(args)
+            .output()
+            .expect("rodeo binary runs")
+    };
+
+    // 1. worktree list --cwd .
+    let out1 = run_in_repo(&["worktree", "list", "--cwd", "."]);
+    assert_eq!(out1.status.code(), Some(0), "{out1:?}");
+    let j1: serde_json::Value = serde_json::from_slice(&out1.stdout).unwrap();
+    let wts1 = j1["result"]["worktrees"].as_array().unwrap();
+    assert_eq!(wts1.len(), 1);
+    assert_eq!(
+        std::fs::canonicalize(wts1[0]["path"].as_str().unwrap()).unwrap(),
+        canon_repo
+    );
+
+    // 2. worktree list --cwd ./sub
+    let out2 = run_in_repo(&["worktree", "list", "--cwd", "./sub"]);
+    assert_eq!(out2.status.code(), Some(0), "{out2:?}");
+    let j2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(j2["result"]["worktrees"].as_array().unwrap().len(), 1);
+
+    // 3. worktree list --cwd ~/relrepo
+    let out3 = run_in_repo(&["worktree", "list", "--cwd", "~/relrepo"]);
+    assert_eq!(out3.status.code(), Some(0), "{out3:?}");
+    let j3: serde_json::Value = serde_json::from_slice(&out3.stdout).unwrap();
+    assert_eq!(j3["result"]["worktrees"].as_array().unwrap().len(), 1);
+
+    // 4. worktree list --cwd "" -> exit 1 invalid_argument
+    let out4 = run_in_repo(&["worktree", "list", "--cwd", ""]);
+    assert_eq!(out4.status.code(), Some(1), "{out4:?}");
+    let j4: serde_json::Value = serde_json::from_slice(&out4.stderr).unwrap();
+    assert_eq!(j4["error"]["code"], "invalid_argument");
+
+    // 5. worktree create --cwd . --branch feat/rel --path ../wt-rel --trust-repository
+    let out5 = run_in_repo(&[
+        "worktree",
+        "create",
+        "--cwd",
+        ".",
+        "--branch",
+        "feat/rel",
+        "--path",
+        "../wt-rel",
+        "--trust-repository",
+    ]);
+    assert_eq!(out5.status.code(), Some(0), "{out5:?}");
+    let j5: serde_json::Value = serde_json::from_slice(&out5.stdout).unwrap();
+    assert!(wt_rel.join("f.txt").exists());
+    let canon_wt = std::fs::canonicalize(&wt_rel).unwrap();
+    let wt_ws_id = j5["result"]["workspace"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let wt_path = j5["result"]["worktree"]["path"].as_str().unwrap();
+    let wt_checkout = j5["result"]["workspace"]["worktree"]["checkout_path"]
+        .as_str()
+        .unwrap();
+    assert!(Path::new(wt_path).is_absolute(), "wt_path={wt_path}");
+    assert!(
+        Path::new(wt_checkout).is_absolute(),
+        "wt_checkout={wt_checkout}"
+    );
+    assert_eq!(std::fs::canonicalize(wt_path).unwrap(), canon_wt);
+    assert_eq!(std::fs::canonicalize(wt_checkout).unwrap(), canon_wt);
+    let wt_pane_cwd = j5["result"]["root_pane"]["cwd"].as_str().unwrap();
+    assert_eq!(std::fs::canonicalize(wt_pane_cwd).unwrap(), canon_wt);
+
+    // 6. worktree open --cwd . --path ../wt-rel and ~/wt-rel
+    for path_arg in ["../wt-rel", "~/wt-rel"] {
+        let out6 = run_in_repo(&["worktree", "open", "--cwd", ".", "--path", path_arg]);
+        assert_eq!(out6.status.code(), Some(0), "{path_arg}: {out6:?}");
+        let j6: serde_json::Value = serde_json::from_slice(&out6.stdout).unwrap();
+        assert_eq!(j6["result"]["already_open"], true, "{path_arg}: {j6}");
+    }
+
+    // 7. workspace create --cwd .
+    let out7 = run_in_repo(&["workspace", "create", "--cwd", "."]);
+    assert_eq!(out7.status.code(), Some(0), "{out7:?}");
+    let j7: serde_json::Value = serde_json::from_slice(&out7.stdout).unwrap();
+    let ws_id = j7["result"]["workspace"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ws7_pane_cwd = j7["result"]["root_pane"]["cwd"].as_str().unwrap();
+    assert!(
+        Path::new(ws7_pane_cwd).is_absolute(),
+        "ws7_pane_cwd={ws7_pane_cwd}"
+    );
+    assert_eq!(std::fs::canonicalize(ws7_pane_cwd).unwrap(), canon_repo);
+
+    // Check herdr-app doc stores absolute space.folder for both workspaces (never "." or "../wt-rel").
+    let client = core.client().await;
+    let app_doc = client.doc_get(doc::NAME, None).await.unwrap();
+    let spaces = app_doc.value["spaces"].as_array().unwrap();
+    for (id, expected) in [(&wt_ws_id, &canon_wt), (&ws_id, &canon_repo)] {
+        let folder = spaces
+            .iter()
+            .find(|sp| sp["id"].as_str() == Some(id.as_str()))
+            .and_then(|sp| sp["folder"].as_str())
+            .unwrap();
+        assert!(Path::new(folder).is_absolute(), "folder={folder}");
+        assert_eq!(std::fs::canonicalize(folder).unwrap(), *expected);
+    }
+
+    // 8. tab create --workspace <ws> --cwd ./sub
+    let out8 = run_in_repo(&["tab", "create", "--workspace", &ws_id, "--cwd", "./sub"]);
+    assert_eq!(out8.status.code(), Some(0), "{out8:?}");
+    let j8: serde_json::Value = serde_json::from_slice(&out8.stdout).unwrap();
+    let tab_pane = j8["result"]["root_pane"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let tab_pane_cwd = j8["result"]["root_pane"]["cwd"].as_str().unwrap();
+    assert_eq!(std::fs::canonicalize(tab_pane_cwd).unwrap(), canon_sub);
+
+    // 9. pane split <pane> --direction right --cwd ./sub
+    let out9 = run_in_repo(&[
+        "pane",
+        "split",
+        &tab_pane,
+        "--direction",
+        "right",
+        "--cwd",
+        "./sub",
+    ]);
+    assert_eq!(out9.status.code(), Some(0), "{out9:?}");
+    let j9: serde_json::Value = serde_json::from_slice(&out9.stdout).unwrap();
+    let split_cwd = j9["result"]["pane"]["cwd"].as_str().unwrap();
+    assert_eq!(std::fs::canonicalize(split_cwd).unwrap(), canon_sub);
+}

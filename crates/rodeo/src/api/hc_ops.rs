@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use config::NewCwd;
@@ -496,6 +497,49 @@ pub fn resolve_caller_pane(doc: &Document, ctx: &CliContext) -> Option<String> {
     None
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(comp.as_os_str()),
+            },
+            Component::Normal(p) => out.push(p),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+fn resolve_local_path_with(raw: &str, home: &str, cwd: Option<&Path>) -> String {
+    let expanded = terminal_env::expand(raw, home);
+    let expanded_path = Path::new(&expanded);
+    let joined = if expanded_path.is_absolute() {
+        expanded_path.to_path_buf()
+    } else if let Some(base) = cwd {
+        base.join(expanded_path)
+    } else {
+        expanded_path.to_path_buf()
+    };
+    normalize_lexical(&joined).to_string_lossy().into_owned()
+}
+
+pub fn resolve_local_path(ctx: &CliContext, raw: &str) -> String {
+    let home = ctx.env_var("HOME").unwrap_or_default();
+    let cwd = std::env::current_dir().ok();
+    resolve_local_path_with(raw, &home, cwd.as_deref())
+}
+
 pub fn resolve_new_cwd(
     ctx: &CliContext,
     doc: &Document,
@@ -509,8 +553,7 @@ pub fn resolve_new_cwd(
         if ctx.machine.is_some() {
             return Some(cwd.trim().to_owned());
         }
-        let home = ctx.env_var("HOME").unwrap_or_default();
-        return Some(terminal_env::expand(cwd, &home));
+        return Some(resolve_local_path(ctx, cwd));
     }
     let home = (ctx.machine.is_none())
         .then(|| ctx.env_var("HOME"))
@@ -543,7 +586,7 @@ pub fn resolve_new_cwd(
             if ctx.machine.is_some() {
                 Some(path.clone())
             } else {
-                Some(terminal_env::expand(path, home.as_deref().unwrap_or("")))
+                Some(resolve_local_path(ctx, path))
             }
         }
     }
@@ -1391,5 +1434,82 @@ mod tests {
 
         let invalid = test_ctx(&[("HERDR_ACTIVE_PANE_ID", "nope")]);
         assert_eq!(resolve_caller_pane(&doc, &invalid), None);
+    }
+
+    #[test]
+    fn resolve_local_path_handles_relative_dot_parent_and_tilde() {
+        let base = Path::new("/tmp/ws/repo");
+        let home = "/tmp/home";
+        assert_eq!(
+            resolve_local_path_with(".", home, Some(base)),
+            "/tmp/ws/repo"
+        );
+        assert_eq!(
+            resolve_local_path_with("./sub", home, Some(base)),
+            "/tmp/ws/repo/sub"
+        );
+        assert_eq!(
+            resolve_local_path_with("../sib", home, Some(base)),
+            "/tmp/ws/sib"
+        );
+        assert_eq!(
+            resolve_local_path_with("a/b/../c", home, Some(base)),
+            "/tmp/ws/repo/a/c"
+        );
+        assert_eq!(resolve_local_path_with("~", home, Some(base)), "/tmp/home");
+        assert_eq!(
+            resolve_local_path_with("~/proj", home, Some(base)),
+            "/tmp/home/proj"
+        );
+        assert_eq!(
+            resolve_local_path_with("/abs/dir/", home, Some(base)),
+            "/abs/dir"
+        );
+        assert_eq!(
+            resolve_local_path_with("  .  ", home, Some(base)),
+            "/tmp/ws/repo"
+        );
+        assert_eq!(resolve_local_path_with("/..", home, Some(base)), "/");
+        assert_eq!(
+            resolve_local_path_with("../../rel", home, None),
+            "../../rel"
+        );
+    }
+
+    #[test]
+    fn resolve_new_cwd_resolves_local_relative_and_tilde() {
+        let doc = test_doc();
+        let terminals = BTreeMap::new();
+        let view = ViewSnapshot::default();
+        let cur = std::env::current_dir().expect("cwd");
+        let local = test_ctx(&[("HOME", "/tmp/test-home")]);
+
+        assert_eq!(
+            resolve_new_cwd(&local, &doc, &terminals, &view, Some("."), None, None),
+            Some(normalize_lexical(&cur).to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            resolve_new_cwd(&local, &doc, &terminals, &view, Some("./sub"), None, None),
+            Some(
+                normalize_lexical(&cur.join("sub"))
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+        assert_eq!(
+            resolve_new_cwd(&local, &doc, &terminals, &view, Some("~/proj"), None, None),
+            Some("/tmp/test-home/proj".to_owned())
+        );
+
+        let mut remote = test_ctx(&[("HOME", "/tmp/test-home")]);
+        remote.machine = Some("box".to_owned());
+        assert_eq!(
+            resolve_new_cwd(&remote, &doc, &terminals, &view, Some("./sub"), None, None),
+            Some("./sub".to_owned())
+        );
+        assert_eq!(
+            resolve_new_cwd(&remote, &doc, &terminals, &view, Some("~/proj"), None, None),
+            Some("~/proj".to_owned())
+        );
     }
 }
