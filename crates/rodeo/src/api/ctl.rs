@@ -378,7 +378,9 @@ impl CtlClient {
         }
         if let Some(explicit) = ctx.env_var(config::CTL_SOCKET_ENV) {
             let path = PathBuf::from(explicit);
-            return probe_socket(&path).await.then_some(Self { socket: path });
+            if probe_socket(&path).await {
+                return Some(Self { socket: path });
+            }
         }
         let active_path = ctx.paths.ctl_active(&ctx.session);
         if let Ok(bytes) = std::fs::read(&active_path)
@@ -542,6 +544,41 @@ mod tests {
         let found = CtlClient::connect(&ctx).await.expect("fallback socket");
         assert_eq!(found.socket(), live_sock);
         assert!(!dead.exists(), "dead socket should be cleaned");
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&ctl_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stale_env_ctl_socket_falls_back_to_live_active_socket() {
+        let dir = std::env::temp_dir().join(format!("rodeo-ctl-stale-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stale_env_sock = dir.join("gone.sock");
+        let mut env = hc::Env::new();
+        env.set("HOME", &dir);
+        env.set("XDG_RUNTIME_DIR", &dir);
+        env.set("UID", "501");
+        env.set(config::CTL_SOCKET_ENV, &stale_env_sock);
+        let paths = config::Paths::from_lookup(|k| env.get(k).map(ToOwned::to_owned));
+        let session = format!("ctlstale-{}", std::process::id());
+        let ctl_dir = paths.ctl_dir(&session);
+        let _ = std::fs::remove_dir_all(&ctl_dir);
+        std::fs::create_dir_all(&ctl_dir).unwrap();
+
+        let live_sock = ctl_dir.join("999.sock");
+        let listener = UnixListener::bind(&live_sock).unwrap();
+        write_active(&paths.ctl_active(&session), &live_sock).unwrap();
+
+        let ctx = CliContext {
+            session: session.clone(),
+            machine: None,
+            env,
+            paths,
+            config: config::Config::default(),
+        };
+        let found = CtlClient::connect(&ctx).await.expect("fallback socket");
+        assert_eq!(found.socket(), live_sock);
         drop(listener);
         let _ = std::fs::remove_dir_all(&ctl_dir);
         let _ = std::fs::remove_dir_all(&dir);
