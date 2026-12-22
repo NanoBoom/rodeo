@@ -1,5 +1,6 @@
 pub mod actions;
 pub mod agents;
+pub mod api;
 pub mod app;
 pub mod appearance;
 pub mod backend;
@@ -31,5 +32,7 @@ pub mod sound;
 pub mod switcher;
 pub mod sync;
 pub mod system_notify;
+pub mod terminal_env;
 pub mod text;
 pub mod view;
+pub mod worktree;

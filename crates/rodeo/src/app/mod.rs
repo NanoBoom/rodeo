@@ -29,6 +29,7 @@ use crate::view::View;
 pub use conn::{Conn, State as ConnState};
 pub use extras::{Files, Git, Listing, strip_controls};
 pub use notify::{Notices, Sent};
+pub use resume::Resume;
 pub use spawn::Spawn;
 
 pub type Apply = Box<dyn FnOnce(&mut App)>;
@@ -157,6 +158,8 @@ pub struct App {
     cursor_shape: Option<vt::CursorShape>,
     mouse_captured: Option<bool>,
     resume: Option<resume::Resume>,
+    pub ctl: Option<crate::api::ctl::CtlHandle>,
+    pub rodeo_meta: HashMap<Option<String>, crate::api::schema::RodeoMetaDoc>,
 }
 
 const FEEDBACK: Duration = Duration::from_secs(2);
@@ -221,6 +224,8 @@ impl App {
             cursor_shape: None,
             mouse_captured: None,
             resume,
+            ctl: None,
+            rodeo_meta: HashMap::new(),
             config,
         };
         for note in options.notes {
@@ -479,6 +484,7 @@ impl App {
 
     pub fn shutdown(&mut self) {
         self.save_view();
+        self.ctl.take();
         for pane in self.panes.iter_mut() {
             pane.detach();
         }

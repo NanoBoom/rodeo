@@ -14,12 +14,14 @@ doc = { package = "rodeo-doc", path = "../doc" }
 futures-util = "0.3.34"
 hc = { package = "rodeo-hc", path = "../hc" }
 ratatui = "0.30"
+regex = "1"
 rustix = { version = "1.1.6", features = ["event", "process", "stdio", "system", "termios"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 terminput = "0.5.16"
 terminput-crossterm = "0.4.12"
 time = { version = "0.3", features = ["formatting", "local-offset"] }
-tokio = { version = "1.53.1", features = ["rt", "macros", "sync", "time", "signal", "process", "io-util", "fs"] }
+tokio = { version = "1.53.1", features = ["rt", "macros", "sync", "time", "signal", "process", "io-util", "fs", "net"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std"] }
 unicode-segmentation = "1.13"

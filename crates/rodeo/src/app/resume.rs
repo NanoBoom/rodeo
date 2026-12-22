@@ -1,10 +1,13 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value, json};
 
 use super::App;
 use crate::view::View;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Resume {
@@ -68,9 +71,19 @@ impl Resume {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let temp = path.with_extension("tmp");
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let stem = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("view.json");
+        let temp = path.with_file_name(format!("{stem}.{pid}.{seq}.tmp"));
         std::fs::write(&temp, serde_json::to_vec_pretty(&value)?)?;
-        std::fs::rename(temp, path)
+        if let Err(error) = std::fs::rename(&temp, path) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn apply(self, view: &mut View) {
@@ -122,6 +135,43 @@ mod tests {
         resume.apply(&mut view);
         assert_eq!(view.space.as_deref(), Some("sp1"));
         assert!(view.zoomed.contains("tb2"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_saves_use_unique_temp_files_and_stay_valid() {
+        let dir =
+            std::env::temp_dir().join(format!("rodeo-resume-concurrent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = Resume::path(&dir.join("default.json"));
+        std::thread::scope(|scope| {
+            for t in 0..8usize {
+                let path = path.clone();
+                scope.spawn(move || {
+                    for i in 0..50usize {
+                        let resume = Resume {
+                            space: Some(format!("sp-{t}-{i}")),
+                            tabs: HashMap::from([(format!("sp-{t}"), format!("tb-{i}"))]),
+                            focus: HashMap::from([(format!("tb-{i}"), format!("p-{t}"))]),
+                            zoomed: if i % 2 == 0 {
+                                vec![format!("tb-{i}")]
+                            } else {
+                                Vec::new()
+                            },
+                        };
+                        resume.save(&path).expect("concurrent save succeeds");
+                        let loaded = Resume::load(&path).expect("saved view is valid json");
+                        assert!(loaded.space.is_some());
+                    }
+                });
+            }
+        });
+        let leftover: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tmp"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover tmp files: {leftover:?}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

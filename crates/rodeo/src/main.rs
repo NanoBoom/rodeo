@@ -32,7 +32,60 @@ fn main() -> ExitCode {
         Command::ConfigCheck => check(&paths),
         Command::ResetKeys => reset_keys(&paths),
         Command::Run { session } => run(&paths, session.as_deref()),
+        Command::Api {
+            session,
+            machine,
+            group,
+            args,
+        } => run_api(paths, session, machine, group, args),
     }
+}
+
+fn run_api(
+    paths: config::Paths,
+    session: Option<String>,
+    machine: Option<String>,
+    group: rodeo::api::ApiGroup,
+    args: Vec<String>,
+) -> ExitCode {
+    use rodeo::api::{CliContext, CliOutcome};
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("rodeo: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let ctx = CliContext::from_env(paths, session, machine);
+    let outcome = runtime.block_on(rodeo::api::run_cli(ctx, group, args));
+    let code = ExitCode::from(outcome.exit_code());
+    match outcome {
+        CliOutcome::Json { id, result } => {
+            let payload = serde_json::json!({ "id": id, "result": result });
+            println!("{payload}");
+        }
+        CliOutcome::RawText(text) => {
+            print!("{text}");
+        }
+        CliOutcome::Silent => {}
+        CliOutcome::Help(text) => {
+            println!("{text}");
+        }
+        CliOutcome::ApiError { id, code, message } => {
+            let payload = serde_json::json!({
+                "id": id,
+                "error": { "code": code, "message": message }
+            });
+            eprintln!("{payload}");
+        }
+        CliOutcome::UsageError(message) => {
+            eprintln!("{message}");
+        }
+    }
+    code
 }
 
 fn colored() -> bool {
@@ -120,14 +173,8 @@ fn options(paths: &config::Paths, session: Option<&str>) -> Result<Options, Exit
         return Err(ExitCode::FAILURE);
     }
     let mut env = hc::Env::current();
-    if let Some(name) = session {
-        env.set("HC_SESSION", name);
-    }
-    let session_name = session
-        .map(str::to_owned)
-        .or_else(|| std::env::var("HC_SESSION").ok())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "default".to_owned());
+    let session_name = rodeo::api::resolve_session(session, |k| std::env::var(k).ok());
+    env.set("HC_SESSION", &session_name);
     Ok(Options {
         env,
         config_path: paths.config.clone(),

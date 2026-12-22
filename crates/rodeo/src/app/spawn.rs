@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Instant;
 
-use config::{NewCwd, ShellMode};
+use config::NewCwd;
 use doc::{Axis, Document, Node, Prefix, Tab};
 use hc::{RunParams, Size};
 
@@ -10,12 +10,14 @@ use super::App;
 use crate::agents::SEEN;
 use crate::ids::{is_pending, local, pending, qualify};
 use crate::sync::Edit;
+use crate::terminal_env;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Spawn {
     pub machine: Option<String>,
     pub space: String,
     pub tab: String,
+    pub pane_id: String,
     pub cwd: Option<String>,
     pub size: (u16, u16),
     pub argv: Vec<String>,
@@ -66,20 +68,7 @@ impl App {
     }
 
     pub fn shell_argv(&self) -> Vec<String> {
-        let shell = self.config.terminal.default_shell.trim();
-        if shell.is_empty() {
-            return Vec::new();
-        }
-        let login = match self.config.terminal.shell_mode {
-            ShellMode::Login => true,
-            ShellMode::NonLogin => false,
-            ShellMode::Auto => cfg!(target_os = "macos"),
-        };
-        let mut argv = vec![shell.to_owned()];
-        if login {
-            argv.push("-l".to_owned());
-        }
-        argv
+        terminal_env::shell_argv(&self.config)
     }
 
     pub fn launch(
@@ -97,6 +86,34 @@ impl App {
             spawn.tab.clone(),
         );
         self.launching.insert(guard.clone());
+        let inherited: Vec<String> = self
+            .env
+            .iter()
+            .filter_map(|(k, _)| k.to_str().map(str::to_owned))
+            .collect();
+        let ctl_socket = self
+            .ctl
+            .as_ref()
+            .filter(|_| spawn.machine.is_none())
+            .map(crate::api::ctl::CtlHandle::socket);
+        let bin_path = spawn
+            .machine
+            .is_none()
+            .then(|| std::env::current_exe().ok())
+            .flatten();
+        let env = if spawn.pane_id.is_empty() {
+            BTreeMap::new()
+        } else {
+            terminal_env::build_env(&terminal_env::PaneEnvParams {
+                workspace_id: &spawn.space,
+                tab_id: &spawn.tab,
+                pane_id: &spawn.pane_id,
+                ctl_socket,
+                bin_path: bin_path.as_deref(),
+                user_env: &[],
+                inherited_keys: &inherited,
+            })
+        };
         let params = RunParams {
             argv: spawn.argv,
             size: Some(Size {
@@ -106,6 +123,7 @@ impl App {
             display: Some(self.display()).filter(|d| !d.is_empty()),
             cwd: spawn.cwd,
             on: spawn.machine.clone(),
+            env,
             labels: BTreeMap::from([
                 ("herdr.space".to_owned(), spawn.space),
                 ("herdr.tab".to_owned(), spawn.tab),
@@ -204,6 +222,7 @@ impl App {
             machine,
             space: space.clone(),
             tab: tab.clone(),
+            pane_id: pane.clone(),
             cwd: Some(folder.clone()).filter(|f| !f.is_empty()),
             size: (0, 0),
             argv: self.shell_argv(),
@@ -235,6 +254,7 @@ impl App {
             machine: machine.clone(),
             space: space.clone(),
             tab: tab.clone(),
+            pane_id: pane.clone(),
             cwd: Some(folder.clone()).filter(|f| !f.is_empty()),
             size: (0, 0),
             argv: self.shell_argv(),
@@ -284,6 +304,7 @@ impl App {
             machine,
             space: space_id.clone(),
             tab: tab.clone(),
+            pane_id: pane.clone(),
             cwd,
             size: (0, 0),
             argv: self.shell_argv(),
@@ -326,6 +347,7 @@ impl App {
             machine,
             space: space_id,
             tab: tab_id,
+            pane_id: pane.clone(),
             cwd,
             size: (0, 0),
             argv: argv.unwrap_or_else(|| self.shell_argv()),
@@ -446,12 +468,5 @@ fn split_edit(target: &str, holds: Option<&str>, axis: Axis, pane: &str, address
 }
 
 pub fn expand(path: &str, home: &str) -> String {
-    let path = path.trim();
-    if path == "~" {
-        return home.to_owned();
-    }
-    match path.strip_prefix("~/") {
-        Some(rest) => format!("{}/{rest}", home.trim_end_matches('/')),
-        None => path.to_owned(),
-    }
+    terminal_env::expand(path, home)
 }

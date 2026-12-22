@@ -69,6 +69,9 @@ impl App {
         self.view.host_focused = focused;
         if focused {
             self.full_redraw = self.config.ui.redraw_on_focus_gained;
+            if let Some(ctl) = &self.ctl {
+                ctl.refresh_active();
+            }
         } else if matches!(
             self.view.drag,
             Some(crate::view::Drag::Program { .. } | crate::view::Drag::Select { .. })

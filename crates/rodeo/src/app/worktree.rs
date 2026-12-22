@@ -1,56 +1,21 @@
 use std::any::Any;
-use std::collections::BTreeMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-use hc::ExecParams;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::App;
 use crate::ids::split;
 use crate::overlay::CloseTarget;
 use crate::overlay::worktree::{self, Action, Repo, Worktree, WorktreeOp};
+use crate::worktree as core_wt;
 
-const LOOK: &str = r#"cd "$1" 2>/dev/null || exit 3
-printf '%s\n' "$HOME"
-git rev-parse --show-toplevel || exit 4
-git rev-parse --path-format=absolute --git-common-dir || exit 4
-git worktree list --porcelain"#;
-const ADD: &str = r#"if git -C "$1" show-ref --verify --quiet "refs/heads/$3"; then
-  git -C "$2" worktree add "$4" "$3"
-else
-  git -C "$2" worktree add -b "$3" "$4" HEAD
-fi"#;
-const SLOW: Duration = Duration::from_secs(600);
 const NOT_GIT: &str = "This workspace is not in a Git repository.";
 const FROM_PARENT: &str = "New and open worktree actions start from the repo parent workspace.";
 const NOT_LINKED: &str = "This workspace is not a Herdr-managed worktree checkout.";
 const NONE_FOUND: &str = "No Git worktrees found for this repo.";
 
-pub fn parse_look(out: &str) -> Option<Repo> {
-    let mut lines = out.splitn(4, '\n');
-    let home = lines.next()?.trim_end().to_owned();
-    let top = lines.next()?.trim_end().to_owned();
-    let common = lines.next()?.trim_end().trim_end_matches('/');
-    let main = common.strip_suffix("/.git").unwrap_or(common).to_owned();
-    let checkouts = worktree::parse_porcelain(lines.next().unwrap_or(""));
-    (!top.is_empty() && !main.is_empty()).then_some(Repo {
-        home,
-        top,
-        main,
-        checkouts,
-    })
-}
-
-fn git_env() -> BTreeMap<String, String> {
-    BTreeMap::from([("LC_ALL".to_owned(), "C".to_owned())])
-}
+pub use crate::worktree::parse_look;
 
 fn failure(exec: &hc::Exec, what: &str) -> String {
-    let stderr = String::from_utf8_lossy(&exec.stderr).trim().to_owned();
-    let stdout = String::from_utf8_lossy(&exec.stdout).trim().to_owned();
-    [stderr, stdout]
-        .into_iter()
-        .find(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("{what} failed"))
+    core_wt::exec_failure(exec, what)
 }
 
 impl App {
@@ -95,13 +60,7 @@ impl App {
             .filter(|s| s.machine == machine.as_deref())
             .filter_map(|s| Some((s.key(), self.space_cwd(&s.key())?.1)))
             .collect();
-        let params = ExecParams {
-            argv: vec!["sh".into(), "-c".into(), LOOK.into(), "sh".into(), cwd],
-            on: machine,
-            env: git_env(),
-            timeout: Some(Duration::from_secs(30)),
-            ..ExecParams::default()
-        };
+        let params = core_wt::look_params(cwd, machine, false);
         self.spawn(async move {
             let result = client.exec(&params).await;
             move |app: &mut App| {
@@ -199,22 +158,15 @@ impl App {
             return self.worktree_failed(id, "hc is not connected".into());
         };
         let machine = split(space).0.map(str::to_owned);
-        let params = ExecParams {
-            argv: vec![
-                "sh".into(),
-                "-c".into(),
-                ADD.into(),
-                "sh".into(),
-                main,
-                top,
-                branch,
-                path.clone(),
-            ],
-            on: machine.clone(),
-            env: git_env(),
-            timeout: Some(SLOW),
-            ..ExecParams::default()
-        };
+        let params = core_wt::add_params(
+            main,
+            top,
+            branch,
+            path.clone(),
+            None,
+            machine.clone(),
+            false,
+        );
         self.spawn(async move {
             let result = client.exec(&params).await;
             move |app: &mut App| match result {
@@ -232,24 +184,8 @@ impl App {
         let Some(client) = self.client() else {
             return self.worktree_failed(id, "hc is not connected".into());
         };
-        let mut argv = vec![
-            "git".into(),
-            "-C".into(),
-            main,
-            "worktree".into(),
-            "remove".into(),
-        ];
-        if force {
-            argv.push("--force".into());
-        }
-        argv.push(path);
-        let params = ExecParams {
-            argv,
-            on: split(&space).0.map(str::to_owned),
-            env: git_env(),
-            timeout: Some(SLOW),
-            ..ExecParams::default()
-        };
+        let params =
+            core_wt::remove_params(main, path, force, split(&space).0.map(str::to_owned), false);
         self.spawn(async move {
             let result = client.exec(&params).await;
             move |app: &mut App| match result {

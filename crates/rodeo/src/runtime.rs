@@ -32,6 +32,9 @@ where
         let size = terminal.size().map_err(io::Error::other)?;
         let mut app = App::new(options, tx.clone());
         app.start(Rect::new(0, 0, size.width, size.height));
+        if let Err(error) = crate::api::ctl::start_server(&mut app, tx.clone()) {
+            tracing::warn!(%error, "cannot start ctl socket listener");
+        }
         let ticker = tx.clone();
         tokio::task::spawn_local(async move {
             let mut interval = tokio::time::interval(TICK);

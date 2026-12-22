@@ -8,7 +8,7 @@ mod schema;
 mod sync;
 mod tree;
 
-pub use edit::{Adopted, Closed, Error, Place};
+pub use edit::{Adopted, Closed, Error, Moved, Place};
 pub use geometry::{Cell, Direction, Rect, Slot, neighbor, split_lengths, split_rect};
 pub use id::{Prefix, fresh_id, is_id};
 pub use names::{folder_name, where_label};

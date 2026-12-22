@@ -143,6 +143,25 @@ impl App {
         if let Some(cwd) = &cwd {
             env.insert("HERDR_ACTIVE_PANE_CWD".to_owned(), cwd.clone());
         }
+        if machine.is_none() {
+            if let Ok(exe) = std::env::current_exe() {
+                env.insert("HERDR_BIN_PATH".to_owned(), exe.display().to_string());
+            }
+            if let Some(ctl) = &self.ctl {
+                env.insert(
+                    config::CTL_SOCKET_ENV.to_owned(),
+                    ctl.socket().display().to_string(),
+                );
+            }
+            if let Some(session) = self
+                .env
+                .get("HC_SESSION")
+                .filter(|v| !v.is_empty())
+                .and_then(|v| v.to_str())
+            {
+                env.insert("HC_SESSION".to_owned(), session.to_owned());
+            }
+        }
         (env, cwd)
     }
 

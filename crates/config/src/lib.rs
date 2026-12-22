@@ -24,7 +24,10 @@ pub use load::{
     CHECK_COMMAND, Loaded, Reload, ReloadStatus, check, read_config, strip_bom, summary,
 };
 pub use model::*;
-pub use paths::{APP_DIR, CONFIG_PATH_ENV, HERDR_CONFIG_PATH_ENV, Migration, Paths};
+pub use paths::{
+    APP_DIR, CONFIG_PATH_ENV, CTL_SOCKET_ENV, HERDR_CONFIG_PATH_ENV, Migration, Paths,
+    session_hash8,
+};
 pub use prefs::{DEFAULT_SECTION_SPLIT, Preferences};
 pub use sidebar::{
     AgentToken, AgentsSidebar, CANONICAL_AGENT_IDS, Condition, Rows, SidebarConfig, SpaceToken,

@@ -59,7 +59,12 @@ pub fn space_lines(
             SpaceToken::GitStatus if !indented && (space.ahead > 0 || space.behind > 0) => {
                 Some(git(space, token, ctx))
             }
-            SpaceToken::Branch | SpaceToken::GitStatus | SpaceToken::Custom(_) => None,
+            SpaceToken::Custom(name) => styled(
+                token,
+                space.tokens.get(name).map(String::as_str)?,
+                secondary,
+            ),
+            SpaceToken::Branch | SpaceToken::GitStatus => None,
         }
     };
     ctx.config

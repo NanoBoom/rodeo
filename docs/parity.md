@@ -94,7 +94,7 @@ Every `[keys]` field, with Herdr's defaults and binding syntax (1.1 to 1.3: modi
 | `resize_pane_left` / `_down` / `_up` / `_right` | unset | match | Changes `size.weight` in the doc. |
 | `toggle_sidebar` | `prefix+b` | match | |
 | `[keys.indexed]` `tabs` / `workspaces` / `agents` | unset | match | Legacy modifier-only form. |
-| `[[keys.command]]` type `shell` | | match | Runs `/bin/sh -lc` on the focused space's machine with `machine.exec`, with `HERDR_ACTIVE_*` env. `HERDR_SOCKET_PATH` and `HERDR_BIN_PATH` are not set. |
+| `[[keys.command]]` type `shell` | | match | Runs `/bin/sh -lc` on the focused space's machine with `machine.exec`, with `HERDR_ACTIVE_*` env; local commands also receive `HERDR_BIN_PATH` and `RODEO_CTL_SOCKET` (and `HC_SESSION` if set). `HERDR_SOCKET_PATH` is not set. |
 | `[[keys.command]]` type `pane` | | hc | A temporary zoomed pane with an hc terminal, closed when the command exits. |
 | `[[keys.command]]` type `popup` | | hc | An hc terminal in the popup overlay, with `width` and `height`. |
 | `[[keys.command]]` type `plugin_action` | | dropped | No plugins. Shows a config diagnostic. |
@@ -116,7 +116,7 @@ Fixed keys in overlays and fields: keybind help, Goto picker, settings, name dia
 | Agent state glyphs, `dots` and `symbols` styles, colors | match | |
 | Sidebar tokens and rules (`ui.sidebar.*`) | match | `branch` and `git_status` come from `machine.exec git` on the space's machine. `machine`, `workspace`, `tab`, `pane`, `agent`, `terminal_title`, `terminal_title_stripped`, `state_icon`, `state_text`: match. |
 | Pane metadata token `$name` | hc | Reads the hc label `name` on the pane's terminal. |
-| Space metadata token `$name` | dropped | Was set by the Herdr socket API. hc has no space objects to label. |
+| Space metadata token `$name` | hc | Stored in separate `rodeo-meta` hc doc via `rodeo workspace report-metadata` (never modifies `herdr-app`). GC'd on workspace close. |
 | Worktree groups in the sidebar (parent, linked checkouts, collapse) | hc | Grouped by the git common dir from `machine.exec`. |
 | Tab bar: labels, focus style, new-tab button, overflow arrows, drag reorder | match | |
 | Tab bar right entries `zoom`, `hostname`, `datetime`, `text`, `command` | match | `hostname` and `command` run on the focused space's machine (`machine.exec`). |
@@ -217,5 +217,5 @@ rodeo reads `~/.config/rodeo/config.toml` with Herdr's schema. On first start it
 | `herdr config reset-keys` | match | `rodeo config reset-keys` |
 | `herdr plugin ...` | dropped | No plugins. |
 | `herdr update` | dropped | No self-update. |
-| Socket API and pane/workspace CLI commands | dropped | `hc` and `herdr-app do` cover programs and layout. |
+| Socket API and pane/workspace CLI commands | match | Phase 1 implemented (`docs/cli-design.md`): global `--session`/`--machine`, `workspace` (7), `worktree` (4), `tab` (6), `pane` (25), `agent` (11). Single CLI engine with 4-primitive `ViewBackend` (`CtlBackend` live TUI socket / `FileBackend` `.view.json`). Uses native `herdr-app` IDs (`sp...`/`tb...`/`p...`) and `hc` addresses. `agent explain --file` returns `unsupported_operation` (phase 2). |
 | Agent integrations install | dropped | Belongs to the app and hc. |

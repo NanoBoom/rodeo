@@ -20,8 +20,6 @@ use crate::text;
 
 pub(crate) type Vt = libghostty_vt::Terminal<'static, 'static>;
 
-const KITTY_PLACEHOLDER: char = '\u{10EEEE}';
-
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("libghostty: {0}")]
@@ -438,31 +436,7 @@ impl Terminal {
 
     fn read_cell(&self, at: PointCoordinate, text: &mut String) -> Option<u8> {
         let grid_ref = self.vt.grid_ref(VtPoint::Screen(at)).ok()?;
-        let width = match grid_ref
-            .cell()
-            .and_then(libghostty_vt::screen::Cell::wide)
-            .ok()?
-        {
-            CellWide::Narrow => 1,
-            CellWide::Wide => 2,
-            CellWide::SpacerTail | CellWide::SpacerHead => 0,
-        };
-        text.clear();
-        let mut chars = ['\0'; 16];
-        match grid_ref.graphemes(&mut chars) {
-            Ok(len) => text.extend(&chars[..len]),
-            Err(libghostty_vt::Error::OutOfSpace { required }) => {
-                let mut chars = vec!['\0'; required];
-                let len = grid_ref.graphemes(&mut chars).unwrap_or(0);
-                text.extend(&chars[..len]);
-            }
-            Err(_) => {}
-        }
-        if width > 0 && (text.is_empty() || text.starts_with(KITTY_PLACEHOLDER)) {
-            text.clear();
-            text.push(' ');
-        }
-        Some(width)
+        crate::export::read_cell_at(&grid_ref, text)
     }
 
     pub fn selection_bounds(&self, selection: &Selection) -> (Point, Point) {
