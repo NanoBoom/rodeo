@@ -62,10 +62,10 @@ pub struct Detection {
 }
 
 pub fn default_command(kind: &str) -> Option<&'static str> {
-    let lower = kind.to_ascii_lowercase();
+    let canon = canonical(kind);
     KNOWN_AGENTS
         .iter()
-        .find(|(k, _)| *k == lower)
+        .find(|(k, _)| *k == canon)
         .map(|(_, cmd)| *cmd)
 }
 
@@ -321,12 +321,9 @@ fn program_name(path: &str) -> String {
 }
 
 pub fn canonical(app: &str) -> String {
-    match app {
-        "claude-code" => "claude".to_owned(),
-        "github-copilot" | "copilot-cli" => "copilot".to_owned(),
-        "open-code" => "opencode".to_owned(),
-        other => other.to_owned(),
-    }
+    crate::ime::agent(app)
+        .map(str::to_owned)
+        .unwrap_or_else(|| app.to_owned())
 }
 
 pub fn strip_activity(title: &str) -> &str {
@@ -513,5 +510,34 @@ mod tests {
             assert_eq!(d.kind, kind);
             assert_eq!(d.authority, SourceAuthority::Foreground);
         }
+    }
+
+    #[test]
+    fn canonical_and_default_command_handle_aliases() {
+        assert_eq!(canonical("antigravity"), "agy");
+        assert_eq!(canonical("antigravity-cli"), "agy");
+        assert_eq!(canonical("Antigravity"), "agy");
+        assert_eq!(canonical("claude-code"), "claude");
+        assert_eq!(canonical("cursor-agent"), "cursor");
+        assert_eq!(canonical("kiro-cli"), "kiro");
+        assert_eq!(canonical("hermes-agent"), "hermes");
+        assert_eq!(canonical("custom"), "custom");
+
+        assert_eq!(default_command("agy"), Some("agy"));
+        assert_eq!(default_command("antigravity"), Some("agy"));
+        assert_eq!(default_command("claude-code"), Some("claude"));
+        assert_eq!(default_command("unknown"), None);
+
+        let term = hc::Terminal {
+            status: Some(hc::Status {
+                state: "idle".into(),
+                app: "antigravity".into(),
+                ..hc::Status::default()
+            }),
+            ..hc::Terminal::default()
+        };
+        let det = detect(&term, None).expect("detected");
+        assert_eq!(det.kind, "agy");
+        assert_eq!(det.state, State::Idle);
     }
 }

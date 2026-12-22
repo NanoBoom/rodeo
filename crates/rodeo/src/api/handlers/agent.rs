@@ -33,6 +33,7 @@ const PROMPT_ENTER_DELAY: Duration = Duration::from_millis(300);
 const PROMPT_STALLED_TIMEOUT: Duration = Duration::from_secs(5);
 const START_SHELL_INIT_RETRY: Duration = Duration::from_secs(2);
 const START_FOREGROUND_SETTLE: Duration = Duration::from_millis(500);
+const START_BLOCKED_SETTLE: Duration = Duration::from_secs(3);
 const DEFAULT_START_TIMEOUT_MS: u64 = 30_000;
 
 pub async fn handle(ctx: &CliContext, args: &[String]) -> CliOutcome {
@@ -766,6 +767,35 @@ async fn attach_cmd(ctx: &CliContext, rest: &[String]) -> CliOutcome {
     }
 }
 
+async fn blocked_start_error(
+    client: &hc::Client,
+    hc_addr: &str,
+    name: &str,
+    expected_kind: &str,
+    matched_pid: Option<i32>,
+    id: &str,
+) -> CliOutcome {
+    // Keep name label on blocked start so users can inspect/send-keys.
+    if let Some(pid) = matched_pid {
+        let updated = AgentNameLabel {
+            name: name.to_owned(),
+            owner_app: Some(expected_kind.to_owned()),
+            owner_pid: Some(pid),
+        };
+        let _ = client
+            .label(
+                hc_addr,
+                [(LABEL_AGENT_NAME, serde_json::to_string(&updated).unwrap())],
+            )
+            .await;
+    }
+    ApiErr::new(
+        err::AGENT_NOT_READY,
+        format!("agent '{name}' started in blocked state"),
+    )
+    .into_outcome(id)
+}
+
 async fn start(ctx: &CliContext, rest: &[String]) -> CliOutcome {
     let id = "cli:agent:start";
     let Some((name, rest_all)) = rest.split_first() else {
@@ -951,6 +981,7 @@ async fn start(ctx: &CliContext, rest: &[String]) -> CliOutcome {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut saw_agent = false;
     let mut fg_seen_at: Option<Instant> = None;
+    let mut blocked_seen_at: Option<Instant> = None;
     let mut matched_pid: Option<i32> = None;
     loop {
         if let Some(term) = tracker.get(&hc_addr)
@@ -960,43 +991,54 @@ async fn start(ctx: &CliContext, rest: &[String]) -> CliOutcome {
             saw_agent = true;
             matched_pid = term.foreground.as_ref().map(|f| f.pid);
             if det.state == State::Blocked {
-                // Keep name label on blocked start so users can inspect/send-keys.
-                if let Some(pid) = matched_pid {
-                    let updated = AgentNameLabel {
-                        name: name.clone(),
-                        owner_app: Some(expected_kind.clone()),
-                        owner_pid: Some(pid),
-                    };
-                    let _ = client
-                        .label(
-                            &hc_addr,
-                            [(LABEL_AGENT_NAME, serde_json::to_string(&updated).unwrap())],
-                        )
-                        .await;
+                fg_seen_at = None;
+                let first = *blocked_seen_at.get_or_insert_with(Instant::now);
+                if first.elapsed() >= START_BLOCKED_SETTLE {
+                    return blocked_start_error(
+                        &client,
+                        &hc_addr,
+                        name,
+                        &expected_kind,
+                        matched_pid,
+                        id,
+                    )
+                    .await;
                 }
-                return ApiErr::new(
-                    err::AGENT_NOT_READY,
-                    format!("agent '{name}' started in blocked state"),
-                )
-                .into_outcome(id);
-            }
-            if matches!(det.state, State::Idle | State::Working | State::Done) {
-                break;
-            }
-            if det.authority == SourceAuthority::Foreground {
-                let first = *fg_seen_at.get_or_insert_with(Instant::now);
-                if first.elapsed() >= START_FOREGROUND_SETTLE {
+            } else {
+                blocked_seen_at = None;
+                if matches!(det.state, State::Idle | State::Working | State::Done) {
                     break;
+                }
+                if det.authority == SourceAuthority::Foreground {
+                    let first = *fg_seen_at.get_or_insert_with(Instant::now);
+                    if first.elapsed() >= START_FOREGROUND_SETTLE {
+                        break;
+                    }
                 }
             }
         } else {
             fg_seen_at = None;
+            blocked_seen_at = None;
         }
         let mut rem = deadline.saturating_duration_since(Instant::now());
         if let Some(first) = fg_seen_at {
             rem = rem.min(START_FOREGROUND_SETTLE.saturating_sub(first.elapsed()));
         }
+        if let Some(first) = blocked_seen_at {
+            rem = rem.min(START_BLOCKED_SETTLE.saturating_sub(first.elapsed()));
+        }
         if rem.is_zero() {
+            if blocked_seen_at.is_some() {
+                return blocked_start_error(
+                    &client,
+                    &hc_addr,
+                    name,
+                    &expected_kind,
+                    matched_pid,
+                    id,
+                )
+                .await;
+            }
             if let Some(first) = fg_seen_at
                 && first.elapsed() >= START_FOREGROUND_SETTLE
             {
