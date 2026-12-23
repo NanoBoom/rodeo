@@ -31,6 +31,10 @@ fn doc() -> Document {
 }
 
 fn app() -> App {
+    app_with_config("[ui]\nconfirm_close = false\n")
+}
+
+fn app_with_config(toml: &str) -> App {
     let dir = std::env::temp_dir().join(format!("rodeo-actions-{}", std::process::id()));
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(
@@ -38,7 +42,7 @@ fn app() -> App {
             env: hc::Env::new().with("HOME", "/home/me"),
             config_path: dir.join("config.toml"),
             prefs_path: dir.join("prefs.json"),
-            loaded: config::Config::parse("[ui]\nconfirm_close = false\n", &dir),
+            loaded: config::Config::parse(toml, &dir),
             host: HostInfo {
                 cell_px: (8, 16),
                 ..HostInfo::default()
@@ -224,4 +228,104 @@ fn hits_match_the_drawn_frame() {
         .collect();
     assert!(row.starts_with(" rodeo▍"), "{row}");
     assert!(row.contains("logs"), "{row}");
+}
+
+#[test]
+fn pane_nav_wrap_and_unzoom_follow_config() {
+    let mut stop_app = app();
+    stop_app.run_action(Action::FocusPaneLeft);
+    assert_eq!(focused(&stop_app), "pa", "default stop does not wrap");
+
+    let mut wrap_app = app_with_config(
+        "[ui]\nconfirm_close = false\n[keys]\npane_nav_at_edge = \"wrap\"\npane_nav_unzoom = true\n",
+    );
+    wrap_app.run_action(Action::FocusPaneLeft);
+    assert_eq!(
+        focused(&wrap_app),
+        "pb",
+        "wrap moves from left edge to right"
+    );
+    wrap_app.run_action(Action::FocusPaneRight);
+    assert_eq!(
+        focused(&wrap_app),
+        "pa",
+        "wrap moves from right edge to left"
+    );
+
+    wrap_app.run_action(Action::Zoom);
+    assert!(wrap_app.view.is_zoomed("tb1"));
+    wrap_app.run_action(Action::FocusPaneRight);
+    assert!(!wrap_app.view.is_zoomed("tb1"), "unzoom clears zoom on nav");
+    assert_eq!(focused(&wrap_app), "pb");
+}
+
+#[test]
+fn pane_nav_passthrough_forwards_only_direct_keys_for_matching_foreground() {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use rodeo::app::Msg;
+
+    let mut app = app_with_config(
+        "[ui]\nconfirm_close = false\n[keys]\n\
+         focus_pane_left = [\"prefix+h\", \"ctrl+h\"]\n\
+         focus_pane_right = [\"prefix+l\", \"ctrl+l\"]\n\
+         resize_pane_left = \"alt+shift+left\"\n\
+         pane_nav_passthrough = [\"nvim\"]\n",
+    );
+    let term_with_fg = |address: &str, name: &str| hc::Terminal {
+        address: address.to_owned(),
+        state: "live".to_owned(),
+        cols: 60,
+        rows: 30,
+        foreground: Some(hc::Foreground {
+            pid: 42,
+            name: name.to_owned(),
+            argv: vec![format!("/opt/homebrew/bin/{name}")],
+            cwd: "/w".to_owned(),
+        }),
+        ..hc::Terminal::default()
+    };
+    app.terminals = hc::Terminals::new(
+        hc::Snapshot {
+            seq: 1,
+            terminals: vec![term_with_fg("t1", "nvim"), term_with_fg("t2", "zsh")],
+        },
+        &hc::Filter::default(),
+    );
+    app.sync_panes();
+
+    // Direct focus key in matching foreground (nvim) passes through.
+    app.handle(Msg::Host(Event::Key(KeyEvent::new(
+        KeyCode::Char('l'),
+        KeyModifiers::CONTROL,
+    ))));
+    assert_eq!(focused(&app), "pa");
+    assert!(!app.panes.get("t1").expect("t1").queued().is_empty());
+
+    // Direct resize key in matching foreground also passes through.
+    let before_len = app.panes.get("t1").expect("t1").queued().len();
+    app.handle(Msg::Host(Event::Key(KeyEvent::new(
+        KeyCode::Left,
+        KeyModifiers::ALT | KeyModifiers::SHIFT,
+    ))));
+    assert_eq!(focused(&app), "pa");
+    assert!(app.panes.get("t1").expect("t1").queued().len() > before_len);
+
+    // Prefixed key still moves focus even inside nvim.
+    app.handle(Msg::Host(Event::Key(KeyEvent::new(
+        KeyCode::Char('b'),
+        KeyModifiers::CONTROL,
+    ))));
+    app.handle(Msg::Host(Event::Key(KeyEvent::new(
+        KeyCode::Char('l'),
+        KeyModifiers::NONE,
+    ))));
+    assert_eq!(focused(&app), "pb");
+
+    // Non-matching foreground (zsh) handles direct key natively.
+    app.handle(Msg::Host(Event::Key(KeyEvent::new(
+        KeyCode::Char('h'),
+        KeyModifiers::CONTROL,
+    ))));
+    assert_eq!(focused(&app), "pa");
+    assert!(app.panes.get("t2").expect("t2").queued().is_empty());
 }

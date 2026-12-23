@@ -18,7 +18,7 @@ pub use keymap::{
 };
 pub use keys::{
     Binding, CommandConfig, CommandKind, DEFAULT_PREFIX, DEFAULT_REMOTE_IMAGE_PASTE, IndexedKeys,
-    KeysConfig, PopupSize,
+    KeysConfig, PaneNavEdge, PopupSize,
 };
 pub use load::{
     CHECK_COMMAND, Loaded, Reload, ReloadStatus, check, read_config, strip_bom, summary,

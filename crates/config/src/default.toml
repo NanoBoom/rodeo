@@ -165,6 +165,14 @@
 # resize_pane_right = ""
 # toggle_sidebar = "prefix+b"
 
+# Pass direct focus_pane_* and resize_pane_* keys through to these foreground
+# processes (case-insensitive executable basename, e.g. ["nvim", "vim"]).
+# pane_nav_passthrough = []
+# Unzoom a zoomed tab when moving focus between panes.
+# pane_nav_unzoom = false
+# Behavior at the edge of a tab when focusing panes: "stop" or "wrap".
+# pane_nav_at_edge = "stop"
+
 # Paste an image from your clipboard into the focused pane. Empty turns it off.
 # remote_image_paste = "ctrl+v"
 

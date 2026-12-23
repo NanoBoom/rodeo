@@ -640,6 +640,11 @@ impl App {
         let Some((tab, pane)) = self.focused_local() else {
             return;
         };
+        if self.config.keys.pane_nav_unzoom && self.view.is_zoomed(&tab) {
+            self.view.zoomed.remove(&tab);
+            self.view.reveal_tab = true;
+            self.relayout();
+        }
         let Some(geom) = self.geoms.get(&tab) else {
             return;
         };
@@ -647,7 +652,12 @@ impl App {
             .machines
             .tab(&tab)
             .and_then(|t| t.machine.map(str::to_owned));
-        if let Some(next) = geom.neighbor(&pane, direction) {
+        let next = geom.neighbor(&pane, direction).or_else(|| {
+            (self.config.keys.pane_nav_at_edge == config::PaneNavEdge::Wrap && !geom.zoomed)
+                .then(|| geom.wrap_neighbor(&pane, direction))
+                .flatten()
+        });
+        if let Some(next) = next {
             self.focus_pane(&qualify(&next, machine.as_deref()));
         }
     }

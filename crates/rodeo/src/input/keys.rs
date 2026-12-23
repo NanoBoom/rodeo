@@ -80,10 +80,33 @@ impl App {
             return;
         }
         match self.keymap.resolve_terminal(key) {
+            Some(TerminalKey::Run(action))
+                if is_pane_nav_action(action) && self.should_passthrough_pane_nav() =>
+            {
+                self.send_key(&key);
+            }
             Some(TerminalKey::Run(action)) => self.run_action(action),
             Some(TerminalKey::EnterPrefix) => self.view.mode = Mode::Prefix,
             None => self.send_key(&key),
         }
+    }
+
+    fn should_passthrough_pane_nav(&self) -> bool {
+        let apps = &self.config.keys.pane_nav_passthrough;
+        if apps.is_empty() {
+            return false;
+        }
+        let Some(address) = self.focused_address() else {
+            return false;
+        };
+        let Some(fg) = self
+            .terminals
+            .get(&address)
+            .and_then(|t| t.foreground.as_ref())
+        else {
+            return false;
+        };
+        matches_passthrough(fg, apps)
     }
 
     pub fn send_key(&mut self, key: &KeyEvent) {
@@ -168,4 +191,33 @@ impl App {
             None => {}
         }
     }
+}
+
+fn is_pane_nav_action(action: Action) -> bool {
+    matches!(
+        action,
+        Action::FocusPaneLeft
+            | Action::FocusPaneDown
+            | Action::FocusPaneUp
+            | Action::FocusPaneRight
+            | Action::ResizePaneLeft
+            | Action::ResizePaneDown
+            | Action::ResizePaneUp
+            | Action::ResizePaneRight
+    )
+}
+
+fn executable_basename(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed)
+}
+
+fn matches_passthrough(fg: &hc::Foreground, apps: &[String]) -> bool {
+    let name = executable_basename(&fg.name);
+    let argv0 = fg.argv.first().map(|a| executable_basename(a));
+    apps.iter().map(|app| app.trim()).any(|app| {
+        !app.is_empty()
+            && (name.eq_ignore_ascii_case(app)
+                || argv0.is_some_and(|a| a.eq_ignore_ascii_case(app)))
+    })
 }
