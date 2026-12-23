@@ -10,12 +10,15 @@ use super::help::typed;
 use super::machine_add::AddForm;
 use super::rename::{Answer, FieldDialog};
 use super::{Ctx, Drawn, Kind, Outcome, Overlay, Request, TextField};
-use crate::model::MachineRow;
+use crate::model::{MachineRow, MachineStatus};
 use crate::sidebar::status_text;
 use crate::text::{truncate, width};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MachineOp {
+    NewWorkspace {
+        machine: String,
+    },
     Add {
         target: String,
         name: Option<String>,
@@ -40,6 +43,7 @@ pub enum MachineOp {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Key {
+    NewWorkspace,
     Add,
     Rename,
     Remove,
@@ -50,7 +54,16 @@ enum Key {
     Close,
 }
 
-const ACTIONS: &[(&str, char, Key)] = &[
+const REMOTE_ACTIONS: &[(&str, char, Key)] = &[
+    ("reconnect", 'c', Key::Connect),
+    ("log in again", 'l', Key::Login),
+    ("update hc there", 'u', Key::Update),
+    ("rename", 'r', Key::Rename),
+    ("remove", 'x', Key::Remove),
+];
+
+const ONLINE_ACTIONS: &[(&str, char, Key)] = &[
+    ("new workspace", 'n', Key::NewWorkspace),
     ("reconnect", 'c', Key::Connect),
     ("log in again", 'l', Key::Login),
     ("update hc there", 'u', Key::Update),
@@ -67,6 +80,18 @@ const REMOTE_HINTS: &[(&str, &str, Key)] = &[
 
 fn remote(machine: Option<&MachineRow>) -> bool {
     machine.is_some_and(|m| m.name.is_some())
+}
+
+fn can_new_workspace(machine: Option<&MachineRow>) -> bool {
+    machine.is_some_and(|m| m.name.is_some() && !m.temporary && m.status == MachineStatus::Online)
+}
+
+fn actions_for(machine: Option<&MachineRow>) -> &'static [(&'static str, char, Key)] {
+    if can_new_workspace(machine) {
+        ONLINE_ACTIONS
+    } else {
+        REMOTE_ACTIONS
+    }
 }
 
 fn hints_for(machine: Option<&MachineRow>) -> &'static [(&'static str, &'static str, Key)] {
@@ -89,6 +114,7 @@ enum Stage {
         confirm: Confirm,
     },
     Actions {
+        machine: String,
         highlighted: usize,
     },
 }
@@ -105,7 +131,7 @@ pub struct MachineManager {
     menu: Option<Rect>,
     rows: Vec<(Rect, usize)>,
     hints: Vec<(Rect, Key)>,
-    items: Vec<(Rect, usize)>,
+    items: Vec<(Rect, Key)>,
 }
 
 impl MachineManager {
@@ -216,7 +242,12 @@ impl MachineManager {
             return Outcome::Stay;
         }
         if key == Key::Menu {
-            self.stage = Stage::Actions { highlighted: 0 };
+            if let Some(machine) = selected.and_then(|m| m.name.clone()) {
+                self.stage = Stage::Actions {
+                    machine,
+                    highlighted: 0,
+                };
+            }
             return Outcome::Stay;
         }
         self.note = None;
@@ -225,9 +256,23 @@ impl MachineManager {
             self.stage = Stage::Add(Box::new(AddForm::new()));
             return Outcome::Stay;
         }
-        let Some(machine) = selected.and_then(|m| m.name.clone()) else {
+        let Some(row) = selected else {
             return Outcome::Stay;
         };
+        let Some(machine) = row.name.clone() else {
+            return Outcome::Stay;
+        };
+        if key == Key::NewWorkspace {
+            if row.temporary {
+                self.error = Some(format!("{machine} is temporary"));
+                return Outcome::Stay;
+            }
+            if row.status != MachineStatus::Online {
+                self.error = Some(format!("{machine} is not ready"));
+                return Outcome::Stay;
+            }
+            return Outcome::Done(Request::Machine(MachineOp::NewWorkspace { machine }));
+        }
         let (op, busy) = match key {
             Key::Rename => {
                 self.stage = Stage::Rename {
@@ -264,7 +309,7 @@ impl MachineManager {
                 },
                 format!("updating {machine}…"),
             ),
-            Key::Add | Key::Close | Key::Menu => return Outcome::Stay,
+            Key::Add | Key::Close | Key::Menu | Key::NewWorkspace => return Outcome::Stay,
         };
         self.busy = Some(busy);
         Outcome::Keep(Request::Machine(op))
@@ -282,6 +327,7 @@ impl MachineManager {
                 let key = match typed(key) {
                     Some('k') => return self.moved(list, -1),
                     Some('j') => return self.moved(list, 1),
+                    Some('n') => Key::NewWorkspace,
                     Some('a') => Key::Add,
                     Some('r') => Key::Rename,
                     Some('x') => Key::Remove,
@@ -297,10 +343,24 @@ impl MachineManager {
     }
 
     fn menu_key(&mut self, key: &KeyEvent, list: &[MachineRow]) -> Outcome {
-        let Stage::Actions { highlighted } = &mut self.stage else {
+        let Stage::Actions { machine, .. } = &self.stage else {
             return Outcome::Stay;
         };
-        let end = ACTIONS.len() - 1;
+        let machine = machine.clone();
+        let Some(at) = list
+            .iter()
+            .position(|m| m.name.as_deref() == Some(machine.as_str()))
+        else {
+            self.stage = Stage::List;
+            return Outcome::Stay;
+        };
+        self.pick(list, at);
+        let actions = actions_for(list.get(at));
+        let Stage::Actions { highlighted, .. } = &mut self.stage else {
+            return Outcome::Stay;
+        };
+        let end = actions.len().saturating_sub(1);
+        *highlighted = (*highlighted).min(end);
         let up = matches!(key.code, KeyCode::Up) || typed(key) == Some('k');
         let down = matches!(key.code, KeyCode::Down) || typed(key) == Some('j');
         if up {
@@ -308,12 +368,14 @@ impl MachineManager {
         } else if down {
             *highlighted = (*highlighted + 1).min(end);
         } else if key.code == KeyCode::Enter {
-            let action = ACTIONS[*highlighted].2;
+            let Some(&(_, _, action)) = actions.get(*highlighted) else {
+                return Outcome::Stay;
+            };
             return self.run(action, list);
         } else if key.code == KeyCode::Esc {
             self.stage = Stage::List;
         } else if let Some(&(_, _, action)) =
-            typed(key).and_then(|c| ACTIONS.iter().find(|(_, k, _)| *k == c))
+            typed(key).and_then(|c| actions.iter().find(|(_, k, _)| *k == c))
         {
             return self.run(action, list);
         }
@@ -397,6 +459,17 @@ impl MachineManager {
     fn render_list(&mut self, area: Rect, buf: &mut Buffer, ctx: &Ctx<'_>) -> Option<Drawn> {
         let p = ctx.palette;
         let list = &ctx.snapshot.machine_list;
+        if let Stage::Actions { machine, .. } = &self.stage {
+            if let Some(pos) = list
+                .iter()
+                .position(|m| m.name.as_deref() == Some(machine.as_str()))
+            {
+                self.picked = Some(machine.clone());
+                self.index = pos;
+            } else {
+                self.stage = Stage::List;
+            }
+        }
         let selected = self.sync(list);
         let rows = u16::try_from(list.len().max(1)).unwrap_or(u16::MAX);
         let said = self
@@ -405,12 +478,15 @@ impl MachineManager {
         let wide = list_width(list, p).max(said.min(76));
         let mut tall = rows.saturating_add(6);
         let open = matches!(self.stage, Stage::Actions { .. });
-        if open && area.width < wide + menu_width() + 5 {
+        let actions = actions_for(list.get(selected));
+        let wide_menu = menu_width(actions);
+        let tall_menu = menu_height(actions);
+        if open && area.width < wide + wide_menu + 5 {
             let row = u16::try_from(selected).unwrap_or(0);
-            tall = tall.max(row + 5 + menu_height());
+            tall = tall.max(row + 5 + tall_menu);
         }
         let outer = if open {
-            let group = popup(area, wide + menu_width() + 1, tall)?;
+            let group = popup(area, wide + wide_menu + 1, tall)?;
             Rect::new(group.x, group.y, wide.min(group.width), group.height)
         } else {
             popup(area, wide, tall)?
@@ -442,13 +518,14 @@ impl MachineManager {
         let body = Rect::new(inner.x, inner.y + 2, inner.width, inner.height - 4);
         self.rows = machine_rows(buf, body, list, selected, p);
         self.footer(buf, inner, list.get(selected), p);
-        if let Stage::Actions { highlighted } = self.stage {
+        if let Stage::Actions { highlighted, .. } = self.stage {
             let anchor = self
                 .rows
                 .iter()
                 .find(|(_, index)| *index == selected)
                 .map_or(body.y, |(rect, _)| rect.y);
-            self.render_menu(area, buf, anchor, highlighted, p);
+            let highlighted = highlighted.min(actions.len().saturating_sub(1));
+            self.render_menu(area, buf, anchor, highlighted, actions, p);
         }
         let covered = self.menu.map_or(outer, |menu| outer.union(menu));
         Some(Drawn::new(covered, None))
@@ -494,11 +571,12 @@ impl MachineManager {
         buf: &mut Buffer,
         row: u16,
         highlighted: usize,
+        actions: &[(&str, char, Key)],
         p: &Palette,
     ) {
-        let wide = menu_width();
+        let wide = menu_width(actions);
         let label = wide - 7;
-        let tall = menu_height();
+        let tall = menu_height(actions);
         let beside = self.popup.right() + 1;
         let left = if beside + wide <= area.right() {
             beside
@@ -511,7 +589,7 @@ impl MachineManager {
             return;
         };
         self.menu = Some(rect);
-        for (index, (name, key, action)) in ACTIONS.iter().enumerate() {
+        for (index, (name, key, action)) in actions.iter().enumerate() {
             let y = inner.y + u16::try_from(index).unwrap_or(0);
             if y >= inner.bottom() {
                 break;
@@ -542,7 +620,7 @@ impl MachineManager {
                 &key.to_string(),
                 hint,
             );
-            self.items.push((line, index));
+            self.items.push((line, *action));
         }
     }
 
@@ -587,12 +665,12 @@ impl MachineManager {
     }
 }
 
-fn menu_height() -> u16 {
-    u16::try_from(ACTIONS.len()).unwrap_or(0) + 2
+fn menu_height(actions: &[(&str, char, Key)]) -> u16 {
+    u16::try_from(actions.len()).unwrap_or(0) + 2
 }
 
-fn menu_width() -> u16 {
-    ACTIONS.iter().map(|(l, _, _)| width(l)).max().unwrap_or(0) + 7
+fn menu_width(actions: &[(&str, char, Key)]) -> u16 {
+    actions.iter().map(|(l, _, _)| width(l)).max().unwrap_or(0) + 7
 }
 
 fn list_width(list: &[MachineRow], p: &Palette) -> u16 {
@@ -777,10 +855,19 @@ impl Overlay for MachineManager {
         let at = Position::new(event.column, event.row);
         match &mut self.stage {
             Stage::List => {}
-            Stage::Actions { .. } => {
+            Stage::Actions { machine, .. } => {
                 if event.kind == MouseEventKind::Down(MouseButton::Left) {
-                    if let Some(&(_, index)) = self.items.iter().find(|(r, _)| r.contains(at)) {
-                        return self.run(ACTIONS[index].2, list);
+                    let machine = machine.clone();
+                    let Some(pos) = list
+                        .iter()
+                        .position(|m| m.name.as_deref() == Some(machine.as_str()))
+                    else {
+                        self.stage = Stage::List;
+                        return Outcome::Stay;
+                    };
+                    self.pick(list, pos);
+                    if let Some(&(_, action)) = self.items.iter().find(|(r, _)| r.contains(at)) {
+                        return self.run(action, list);
                     }
                     self.stage = Stage::List;
                 }
@@ -904,12 +991,26 @@ mod tests {
         manager.pick(&list, 1);
         assert_eq!(hints_for(list.get(1)), REMOTE_HINTS);
         manager.list_key(&enter, &list);
-        assert!(matches!(manager.stage, Stage::Actions { highlighted: 0 }));
+        assert!(matches!(
+            manager.stage,
+            Stage::Actions { highlighted: 0, .. }
+        ));
         manager.menu_key(&KeyEvent::from(KeyCode::Down), &list);
-        assert!(matches!(manager.stage, Stage::Actions { highlighted: 1 }));
+        assert!(matches!(
+            manager.stage,
+            Stage::Actions { highlighted: 1, .. }
+        ));
         manager.menu_key(&KeyEvent::from(KeyCode::Esc), &list);
         assert!(manager.is_listing());
         manager.list_key(&enter, &list);
+        assert_eq!(
+            manager.menu_key(&KeyEvent::from(KeyCode::Enter), &list),
+            Outcome::Done(Request::Machine(MachineOp::NewWorkspace {
+                machine: "box".into()
+            }))
+        );
+        manager.list_key(&enter, &list);
+        manager.menu_key(&KeyEvent::from(KeyCode::Down), &list);
         assert_eq!(
             manager.menu_key(&KeyEvent::from(KeyCode::Enter), &list),
             Outcome::Keep(Request::Machine(MachineOp::Connect {
@@ -919,5 +1020,161 @@ mod tests {
         manager.finished(Ok(None));
         manager.list_key(&KeyEvent::from(KeyCode::Char('x')), &list);
         assert!(matches!(manager.stage, Stage::Remove { .. }));
+    }
+
+    #[test]
+    fn new_workspace_only_runs_for_online_non_temporary_remote_machines() {
+        let offline = MachineRow {
+            status: MachineStatus::Reconnecting,
+            ..row(Some("down"), "d")
+        };
+        let connecting = MachineRow {
+            status: MachineStatus::Connecting,
+            ..row(Some("boot"), "b")
+        };
+        let attention = MachineRow {
+            status: MachineStatus::Attention,
+            ..row(Some("auth"), "a")
+        };
+        let disabled = MachineRow {
+            status: MachineStatus::Disabled,
+            ..row(Some("off"), "o")
+        };
+        let temp = MachineRow {
+            temporary: true,
+            ..row(Some("tmp"), "t")
+        };
+        let list = vec![
+            row(None, ""),
+            row(Some("box"), "x"),
+            offline,
+            connecting,
+            attention,
+            disabled,
+            temp,
+        ];
+        let mut manager = MachineManager::new(None);
+        let n = KeyEvent::from(KeyCode::Char('n'));
+        let enter = KeyEvent::from(KeyCode::Enter);
+
+        // Local row silently ignores `n`.
+        assert_eq!(manager.list_key(&n, &list), Outcome::Stay);
+        assert_eq!(manager.error(), None);
+
+        // Online non-temporary remote machine accepts `n` in list view.
+        manager.pick(&list, 1);
+        assert_eq!(actions_for(list.get(1)), ONLINE_ACTIONS);
+        assert_eq!(
+            manager.list_key(&n, &list),
+            Outcome::Done(Request::Machine(MachineOp::NewWorkspace {
+                machine: "box".into()
+            }))
+        );
+        assert!(!manager.is_busy());
+
+        // Non-online remote machines omit "new workspace" and report not ready on `n`.
+        for (idx, name) in [(2, "down"), (3, "boot"), (4, "auth"), (5, "off")] {
+            manager.pick(&list, idx);
+            assert_eq!(actions_for(list.get(idx)), REMOTE_ACTIONS);
+            manager.list_key(&enter, &list);
+            assert_eq!(
+                manager.menu_key(&enter, &list),
+                Outcome::Keep(Request::Machine(MachineOp::Connect {
+                    machine: name.into()
+                }))
+            );
+            manager.finished(Ok(None));
+            assert_eq!(manager.list_key(&n, &list), Outcome::Stay);
+            assert_eq!(
+                manager.error(),
+                Some(format!("{name} is not ready").as_str())
+            );
+        }
+
+        // Temporary remote machine omits "new workspace" and reports temporary on `n`.
+        manager.pick(&list, 6);
+        assert_eq!(actions_for(list.get(6)), REMOTE_ACTIONS);
+        assert_eq!(manager.list_key(&n, &list), Outcome::Stay);
+        assert_eq!(manager.error(), Some("tmp is temporary"));
+    }
+
+    #[test]
+    fn menu_clamps_highlight_when_actions_shrink() {
+        let mut list = vec![row(None, ""), row(Some("box"), "b")];
+        let mut manager = MachineManager::new(Some("box".into()));
+        manager.list_key(&KeyEvent::from(KeyCode::Enter), &list);
+        for _ in 0..ONLINE_ACTIONS.len() {
+            manager.menu_key(&KeyEvent::from(KeyCode::Down), &list);
+        }
+        assert!(matches!(
+            manager.stage,
+            Stage::Actions { highlighted, .. } if highlighted == ONLINE_ACTIONS.len() - 1
+        ));
+        list[1].status = MachineStatus::Reconnecting;
+        assert_eq!(
+            manager.menu_key(&KeyEvent::from(KeyCode::Enter), &list),
+            Outcome::Stay
+        );
+        assert!(matches!(manager.stage, Stage::Remove { .. }));
+    }
+
+    #[test]
+    fn actions_menu_pins_machine_and_supports_shortcut_and_mouse_keys() {
+        let mut list = vec![row(None, ""), row(Some("arc"), "a"), row(Some("box"), "b")];
+        let mut manager = MachineManager::new(Some("box".into()));
+        let enter = KeyEvent::from(KeyCode::Enter);
+        let n = KeyEvent::from(KeyCode::Char('n'));
+
+        // Pressing `n` inside the actions menu triggers NewWorkspace.
+        manager.list_key(&enter, &list);
+        assert_eq!(
+            manager.menu_key(&n, &list),
+            Outcome::Done(Request::Machine(MachineOp::NewWorkspace {
+                machine: "box".into()
+            }))
+        );
+
+        // Removing the pinned machine while menu is open closes the menu safely.
+        manager.list_key(&enter, &list);
+        let without_box = vec![row(None, ""), row(Some("arc"), "a")];
+        assert_eq!(manager.menu_key(&enter, &without_box), Outcome::Stay);
+        assert!(manager.is_listing());
+
+        // Cached mouse items bind to Key, not index, when status shrinks between render and click.
+        manager.pick(&list, 2);
+        manager.list_key(&enter, &list);
+        let new_rect = Rect::new(10, 5, 18, 1);
+        let connect_rect = Rect::new(10, 6, 18, 1);
+        manager.items = vec![(new_rect, Key::NewWorkspace), (connect_rect, Key::Connect)];
+        list[2].status = MachineStatus::Reconnecting;
+        let config = config::Config::default();
+        let palette = config.palette(None);
+        let keymap = config::Keymap::default();
+        let snapshot = crate::model::Snapshot {
+            machine_list: list.clone(),
+            ..crate::model::Snapshot::default()
+        };
+        let ctx = Ctx {
+            palette: &palette,
+            keymap: &keymap,
+            config: &config,
+            snapshot: &snapshot,
+        };
+        let click = |col: u16, row: u16| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        assert_eq!(manager.mouse(&click(12, 5), &ctx), Outcome::Stay);
+        assert_eq!(manager.error(), Some("box is not ready"));
+        manager.list_key(&enter, &list);
+        manager.items = vec![(new_rect, Key::NewWorkspace), (connect_rect, Key::Connect)];
+        assert_eq!(
+            manager.mouse(&click(12, 6), &ctx),
+            Outcome::Keep(Request::Machine(MachineOp::Connect {
+                machine: "box".into()
+            }))
+        );
     }
 }
