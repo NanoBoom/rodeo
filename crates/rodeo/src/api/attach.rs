@@ -69,7 +69,7 @@ pub async fn attach_terminal(
     _takeover: bool,
 ) -> Result<(), String> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        return Err("agent attach requires an interactive terminal (TTY)".to_owned());
+        return Err("attach requires an interactive terminal (TTY)".to_owned());
     }
     let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
     let mut opts = AttachOptions::new(address, cols.max(2), rows.max(1));

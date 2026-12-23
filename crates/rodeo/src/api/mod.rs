@@ -50,6 +50,13 @@ pub enum ApiGroup {
     Tab,
     Pane,
     Agent,
+    Terminal,
+    Notification,
+    Status,
+    Api,
+    Completion,
+    Server,
+    Machine,
 }
 
 impl ApiGroup {
@@ -60,6 +67,13 @@ impl ApiGroup {
             Self::Tab => "tab",
             Self::Pane => "pane",
             Self::Agent => "agent",
+            Self::Terminal => "terminal",
+            Self::Notification => "notification",
+            Self::Status => "status",
+            Self::Api => "api",
+            Self::Completion => "completion",
+            Self::Server => "server",
+            Self::Machine => "machine",
         }
     }
 }
@@ -130,6 +144,10 @@ pub enum CliOutcome {
         code: String,
         message: String,
     },
+    Failure {
+        stdout: Option<String>,
+        stderr: Option<String>,
+    },
     UsageError(String),
 }
 
@@ -156,7 +174,7 @@ impl CliOutcome {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Json { .. } | Self::RawText(_) | Self::Silent | Self::Help(_) => 0,
-            Self::ApiError { .. } => 1,
+            Self::ApiError { .. } | Self::Failure { .. } => 1,
             Self::UsageError(_) => 2,
         }
     }
@@ -363,6 +381,45 @@ pub enum PaneInput {
     Paste { text: String, submit_enter: bool },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CtlToastPosition {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl CtlToastPosition {
+    pub const fn to_config(self) -> config::ToastPosition {
+        match self {
+            Self::TopLeft => config::ToastPosition::TopLeft,
+            Self::TopRight => config::ToastPosition::TopRight,
+            Self::BottomLeft => config::ToastPosition::BottomLeft,
+            Self::BottomRight => config::ToastPosition::BottomRight,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CtlNotificationSound {
+    #[default]
+    None,
+    Done,
+    Request,
+}
+
+impl CtlNotificationSound {
+    pub const fn to_config(self) -> Option<config::Sound> {
+        match self {
+            Self::None => None,
+            Self::Done => Some(config::Sound::Done),
+            Self::Request => Some(config::Sound::Request),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum CtlRequest {
@@ -380,16 +437,47 @@ pub enum CtlRequest {
         pane_id: String,
         input: PaneInput,
     },
+    SetWindowTitle {
+        title: Option<String>,
+    },
+    ShowNotification {
+        title: String,
+        body: Option<String>,
+        position: Option<CtlToastPosition>,
+        sound: CtlNotificationSound,
+    },
+    ReloadConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CtlResponse {
-    View { view: ViewSnapshot },
+    View {
+        view: ViewSnapshot,
+    },
     Ok,
-    Read { snapshot: Option<CtlReadSnapshot> },
-    Written { written: bool },
-    Error { code: String, message: String },
+    Read {
+        snapshot: Option<CtlReadSnapshot>,
+    },
+    Written {
+        written: bool,
+    },
+    WindowTitle {
+        changed: bool,
+        reason: String,
+    },
+    Notification {
+        shown: bool,
+        reason: String,
+    },
+    ReloadConfig {
+        status: String,
+        diagnostics: Vec<String>,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
 }
 
 pub async fn run_cli(ctx: CliContext, group: ApiGroup, args: Vec<String>) -> CliOutcome {

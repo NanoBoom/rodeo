@@ -211,11 +211,11 @@ rodeo reads `~/.config/rodeo/config.toml` with Herdr's schema. On first start it
 | `herdr` (attach default session) | match | `rodeo` |
 | `herdr session list/attach` | hc | `rodeo --session <name>`; `hc` lists sessions. |
 | `herdr --remote` | hc | Run `rodeo` on the remote host, or add it as an hc machine. |
-| `herdr server stop/reload-config` | hc | `hc server stop`. Reload is the `reload_config` key. |
+| `herdr server stop/reload-config` | match | `rodeo server stop` calls `hc server stop`; `rodeo server reload-config` reloads all live `rodeo` clients via ctl socket (or checks config when headless). |
 | `herdr --default-config` | match | `rodeo --default-config` |
 | `herdr config check` | match | `rodeo config check` |
 | `herdr config reset-keys` | match | `rodeo config reset-keys` |
 | `herdr plugin ...` | dropped | No plugins. |
 | `herdr update` | dropped | No self-update. |
-| Socket API and pane/workspace CLI commands | match | Phase 1 implemented (`docs/cli-design.md`): global `--session`/`--machine`, `workspace` (7), `worktree` (4), `tab` (6), `pane` (25), `agent` (11). Single CLI engine with 4-primitive `ViewBackend` (`CtlBackend` live TUI socket / `FileBackend` `.view.json`). Uses native `herdr-app` IDs (`sp...`/`tb...`/`p...`) and `hc` addresses. `agent explain --file` returns `unsupported_operation` (phase 2). |
+| Socket API and pane/workspace CLI commands | match | Global `--session`/`--machine`, `workspace` (7), `worktree` (4), `tab` (6), `pane` (25), `agent` (11), `terminal` (`attach`, `title set/clear`), `notification show`, `status` (`server`, `client`), `api snapshot`, `completion`/`completions` (5 shells), `server` (`stop`, `reload-config`), and `machine` (`list`, `status`, `reconnect`, `add`, `rename`, `remove`; `enable`/`disable` reserved as `unsupported_operation`). Single CLI engine with 4-primitive `ViewBackend` (`CtlBackend` live TUI socket / `FileBackend` `.view.json`). Uses native `herdr-app` IDs (`sp...`/`tb...`/`p...`) and `hc` addresses. `agent explain --file` returns `unsupported_operation` (phase 2). |
 | Agent integrations install | dropped | Belongs to the app and hc. |

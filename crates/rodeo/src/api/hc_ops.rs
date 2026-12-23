@@ -58,6 +58,28 @@ impl ApiErr {
     }
 }
 
+pub fn resolve_machine<'a>(
+    machines: &'a [hc::MachineView],
+    selector: &str,
+) -> Result<&'a hc::MachineView, String> {
+    let by_name: Vec<_> = machines.iter().filter(|m| m.name == selector).collect();
+    if by_name.len() == 1 {
+        return Ok(by_name[0]);
+    }
+    if by_name.len() > 1 {
+        return Err(format!("machine selector '{selector}' is ambiguous"));
+    }
+    let by_id: Vec<_> = machines
+        .iter()
+        .filter(|m| !m.id.is_empty() && m.id == selector)
+        .collect();
+    match by_id.as_slice() {
+        [only] => Ok(*only),
+        [] => Err(format!("machine '{selector}' not found")),
+        _ => Err(format!("machine selector '{selector}' is ambiguous")),
+    }
+}
+
 pub async fn connect_hc(ctx: &CliContext) -> Result<hc::Client, ApiErr> {
     let client = hc::Client::connect_env(&ctx.env)
         .await

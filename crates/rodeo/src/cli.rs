@@ -35,11 +35,11 @@ pub const USAGE: &str = "usage:
   rodeo --help | --version
 
 commands:
-  workspace   manage workspaces (list, create, get, focus, rename, report-metadata, close)
-  worktree    manage git worktrees (list, create, open, remove)
-  tab         manage tabs (list, create, get, focus, rename, close)
-  pane        manage panes, layout, I/O, and hooks (split, move, read, send-keys, run, ...)
-  agent       manage agents (list, get, prompt, focus, wait, attach, start, explain, ...)
+  workspace | worktree       workspaces and git worktrees
+  tab | pane | agent         tabs, panes (layout, I/O, hooks), and agents
+  terminal | notification    attach, window title, and notifications (show)
+  status | api | completion  status, snapshot, and shell completions
+  server | machine           stop/reload-config and manage hc machines
 
 Run `rodeo <command> --help` for subcommands and options.
 
@@ -109,7 +109,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
                 machine = Some(name.clone());
                 continue;
             }
-            "workspace" | "worktree" | "tab" | "pane" | "agent" => {
+            "workspace" | "worktree" | "tab" | "pane" | "agent" | "terminal" | "notification"
+            | "status" | "api" | "completion" | "completions" | "server" | "machine" => {
                 if command.is_some() {
                     return Err("give one command at a time".into());
                 }
@@ -119,6 +120,13 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
                     "tab" => ApiGroup::Tab,
                     "pane" => ApiGroup::Pane,
                     "agent" => ApiGroup::Agent,
+                    "terminal" => ApiGroup::Terminal,
+                    "notification" => ApiGroup::Notification,
+                    "status" => ApiGroup::Status,
+                    "api" => ApiGroup::Api,
+                    "completion" | "completions" => ApiGroup::Completion,
+                    "server" => ApiGroup::Server,
+                    "machine" => ApiGroup::Machine,
                     _ => unreachable!(),
                 };
                 validate_opt("--session", session.as_deref())?;
@@ -155,7 +163,10 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
     validate_opt("--session", session.as_deref())?;
     validate_opt("--machine", machine.as_deref())?;
     if machine.is_some() {
-        return Err("--machine requires a workspace, worktree, tab, pane, or agent command".into());
+        return Err(
+            "--machine requires a workspace, worktree, tab, pane, agent, status, or api command"
+                .into(),
+        );
     }
     Ok(command.unwrap_or(Command::Run { session }))
 }
@@ -202,11 +213,17 @@ mod tests {
         );
         assert_eq!(lines[15], "");
         assert_eq!(lines[16], "  commands:");
-        assert!(lines[17].contains("workspace"));
-        assert!(lines[18].contains("worktree"));
-        assert!(lines[19].contains("tab"));
-        assert!(lines[20].contains("pane"));
-        assert!(lines[21].contains("agent"));
+        assert!(lines[17].contains("workspace") && lines[17].contains("worktree"));
+        assert!(
+            lines[18].contains("tab") && lines[18].contains("pane") && lines[18].contains("agent")
+        );
+        assert!(lines[19].contains("terminal") && lines[19].contains("notification"));
+        assert!(
+            lines[20].contains("status")
+                && lines[20].contains("api")
+                && lines[20].contains("completion")
+        );
+        assert!(lines[21].contains("server") && lines[21].contains("machine"));
         assert_eq!(lines[22], "");
         assert_eq!(
             lines[23],
@@ -298,5 +315,20 @@ mod tests {
                 args: vec!["explain".into(), "--help".into()],
             })
         );
+        for (input, expected) in [
+            (&["terminal", "title", "clear"][..], ApiGroup::Terminal),
+            (&["notification", "show", "hi"][..], ApiGroup::Notification),
+            (&["status", "--json"][..], ApiGroup::Status),
+            (&["api", "snapshot"][..], ApiGroup::Api),
+            (&["completion", "zsh"][..], ApiGroup::Completion),
+            (&["completions", "bash"][..], ApiGroup::Completion),
+            (&["server", "reload-config"][..], ApiGroup::Server),
+            (&["machine", "list"][..], ApiGroup::Machine),
+        ] {
+            let Ok(Command::Api { group, .. }) = run(input) else {
+                panic!("expected Api command for {input:?}");
+            };
+            assert_eq!(group, expected);
+        }
     }
 }

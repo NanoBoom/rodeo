@@ -91,6 +91,20 @@ impl Sounds {
         }
     }
 
+    pub fn play_sync(sound: Sound, custom: Option<PathBuf>) {
+        if let Some(path) = custom {
+            match play_file(&path, Kind::Mp3) {
+                Ok(()) => return,
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), %error, "custom sound failed; using the built-in one");
+                }
+            }
+        }
+        if let Err(error) = play_builtin(sound) {
+            tracing::debug!(%error, ?sound, "no sound played");
+        }
+    }
+
     pub fn play(&mut self, sound: Sound, custom: Option<PathBuf>) {
         if self.played.len() == HISTORY {
             self.played.remove(0);
@@ -102,17 +116,7 @@ impl Sounds {
         let spawned = std::thread::Builder::new()
             .name("rodeo-sound".into())
             .spawn(move || {
-                if let Some(path) = custom {
-                    match play_file(&path, Kind::Mp3) {
-                        Ok(()) => return,
-                        Err(error) => {
-                            tracing::warn!(path = %path.display(), %error, "custom sound failed; using the built-in one");
-                        }
-                    }
-                }
-                if let Err(error) = play_builtin(sound) {
-                    tracing::debug!(%error, ?sound, "no sound played");
-                }
+                Self::play_sync(sound, custom);
             });
         if let Err(error) = spawned {
             tracing::warn!(%error, "cannot start the sound thread");

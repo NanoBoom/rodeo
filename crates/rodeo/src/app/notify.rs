@@ -205,12 +205,13 @@ impl App {
                         dot,
                         until: Instant::now(),
                         target: Some(pane_key),
+                        position: None,
                     },
                     kind.ttl(),
                 );
             }
             ToastDelivery::Terminal if !quiet => {
-                self.notify_host(&title, &body);
+                let _ = self.notify_host(&title, &body);
                 self.notices.record(delivery, &title, &body);
             }
             ToastDelivery::System if !quiet => {
@@ -238,6 +239,54 @@ impl App {
         }
     }
 
+    pub fn show_cli_notification(
+        &mut self,
+        title: &str,
+        body: Option<&str>,
+        position: Option<config::ToastPosition>,
+        sound: Option<config::Sound>,
+    ) -> (bool, &'static str) {
+        let body_text = body.unwrap_or("");
+        let delivery = self.config.ui.toast.delivery;
+        match delivery {
+            ToastDelivery::Off => return (false, "disabled"),
+            ToastDelivery::Herdr => {
+                self.queue_notice(
+                    Notice {
+                        title: title.to_owned(),
+                        body: body_text.to_owned(),
+                        dot: NoticeDot::Accent,
+                        until: Instant::now(),
+                        target: None,
+                        position: Some(position.unwrap_or(self.config.ui.toast.herdr.position)),
+                    },
+                    Duration::from_secs(5),
+                );
+            }
+            ToastDelivery::Terminal => {
+                if !self.notify_host(title, body_text) {
+                    return (false, "unsupported_terminal");
+                }
+                self.notices.record(delivery, title, body_text);
+            }
+            ToastDelivery::System => {
+                if !self.notices.testing {
+                    crate::system_notify::show(title, body_text);
+                }
+                self.notices.record(delivery, title, body_text);
+            }
+        }
+        if let Some(snd) = sound
+            && self.config.ui.sound.allows(None)
+        {
+            let dir = self.config_path.parent().unwrap_or_else(|| Path::new("."));
+            let custom = self.config.ui.sound.path_for(snd, dir);
+            self.notices.sounds.play(snd, custom);
+        }
+        self.dirty = true;
+        (true, "shown")
+    }
+
     pub fn next_notice(&mut self) {
         self.notice = self.notices.queue.pop_front().map(|(notice, ttl)| Notice {
             until: Instant::now() + ttl,
@@ -253,7 +302,7 @@ impl App {
         notice
     }
 
-    fn notify_host(&mut self, title: &str, body: &str) {
+    fn notify_host(&mut self, title: &str, body: &str) -> bool {
         let (title, body) = (
             crate::system_notify::clean(title),
             crate::system_notify::clean(body),
@@ -270,7 +319,7 @@ impl App {
         } else if term == "xterm-ghostty" || term.contains("wezterm") {
             format!("\x1b]9;{title}: {body}\x1b\\")
         } else {
-            return;
+            return false;
         };
         let wrapped = if var("TMUX").is_some() {
             format!("\x1bPtmux;{}\x1b\\", sequence.replace('\x1b', "\x1b\x1b"))
@@ -278,6 +327,7 @@ impl App {
             sequence
         };
         self.out.extend_from_slice(wrapped.as_bytes());
+        true
     }
 }
 

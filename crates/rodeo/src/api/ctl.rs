@@ -10,8 +10,8 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
 use super::{
-    CliContext, CtlReadFormat, CtlReadSnapshot, CtlReadSource, CtlRequest, CtlResponse, PaneInput,
-    ViewMutation, ViewSnapshot, err, keys,
+    CliContext, CtlNotificationSound, CtlReadFormat, CtlReadSnapshot, CtlReadSource, CtlRequest,
+    CtlResponse, CtlToastPosition, PaneInput, ViewMutation, ViewSnapshot, err, keys,
 };
 use crate::app::{App, Msg};
 use crate::panes::Link;
@@ -254,6 +254,48 @@ fn handle_request(app: &mut App, request: CtlRequest) -> CtlResponse {
             let written = write_pane_sync(app, &pane_id, input);
             CtlResponse::Written { written }
         }
+        CtlRequest::SetWindowTitle { title } => {
+            let (changed, reason) = app.set_window_title_override(title);
+            if reason == "invalid" {
+                CtlResponse::Error {
+                    code: err::INVALID_ARGUMENT.to_owned(),
+                    message: "window title is empty".to_owned(),
+                }
+            } else {
+                CtlResponse::WindowTitle {
+                    changed,
+                    reason: reason.to_owned(),
+                }
+            }
+        }
+        CtlRequest::ShowNotification {
+            title,
+            body,
+            position,
+            sound,
+        } => {
+            let (shown, reason) = app.show_cli_notification(
+                &title,
+                body.as_deref(),
+                position.map(CtlToastPosition::to_config),
+                sound.to_config(),
+            );
+            CtlResponse::Notification {
+                shown,
+                reason: reason.to_owned(),
+            }
+        }
+        CtlRequest::ReloadConfig => {
+            let status = match app.reload_config_status() {
+                config::ReloadStatus::Applied => "applied",
+                config::ReloadStatus::Partial => "partial",
+                config::ReloadStatus::Failed => "failed",
+            };
+            CtlResponse::ReloadConfig {
+                status: status.to_owned(),
+                diagnostics: app.diagnostics.clone(),
+            }
+        }
     }
 }
 
@@ -425,6 +467,52 @@ impl CtlClient {
         None
     }
 
+    pub async fn connect_all(ctx: &CliContext) -> Vec<Self> {
+        if ctx.machine.is_some() {
+            return Vec::new();
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut live = Vec::new();
+        if let Some(explicit) = ctx.env_var(config::CTL_SOCKET_ENV) {
+            let path = PathBuf::from(explicit);
+            let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if probe_socket(&path).await && seen.insert(key) {
+                live.push(Self { socket: path });
+            }
+        }
+        let dir = ctx.paths.ctl_dir(&ctx.session);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return live;
+        };
+        let mut candidates: Vec<(SystemTime, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let path = e.path();
+                (path.extension().and_then(|s| s.to_str()) == Some("sock")).then(|| {
+                    let modified = e
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(UNIX_EPOCH);
+                    (modified, path)
+                })
+            })
+            .collect();
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (_, path) in candidates {
+            let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if seen.contains(&key) {
+                continue;
+            }
+            if probe_socket(&path).await {
+                seen.insert(key);
+                live.push(Self { socket: path });
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        live
+    }
+
     pub async fn call(&self, request: &CtlRequest) -> Result<CtlResponse, String> {
         let mut stream = tokio::time::timeout(CALL_TIMEOUT, UnixStream::connect(&self.socket))
             .await
@@ -496,6 +584,47 @@ impl CtlClient {
             .await?
         {
             CtlResponse::Written { written } => Ok(written),
+            CtlResponse::Error { message, .. } => Err(message),
+            other => Err(format!("unexpected ctl response: {other:?}")),
+        }
+    }
+
+    pub async fn set_window_title(&self, title: Option<String>) -> Result<(bool, String), String> {
+        match self.call(&CtlRequest::SetWindowTitle { title }).await? {
+            CtlResponse::WindowTitle { changed, reason } => Ok((changed, reason)),
+            CtlResponse::Error { message, .. } => Err(message),
+            other => Err(format!("unexpected ctl response: {other:?}")),
+        }
+    }
+
+    pub async fn show_notification(
+        &self,
+        title: String,
+        body: Option<String>,
+        position: Option<CtlToastPosition>,
+        sound: CtlNotificationSound,
+    ) -> Result<(bool, String), String> {
+        match self
+            .call(&CtlRequest::ShowNotification {
+                title,
+                body,
+                position,
+                sound,
+            })
+            .await?
+        {
+            CtlResponse::Notification { shown, reason } => Ok((shown, reason)),
+            CtlResponse::Error { message, .. } => Err(message),
+            other => Err(format!("unexpected ctl response: {other:?}")),
+        }
+    }
+
+    pub async fn reload_config(&self) -> Result<(String, Vec<String>), String> {
+        match self.call(&CtlRequest::ReloadConfig).await? {
+            CtlResponse::ReloadConfig {
+                status,
+                diagnostics,
+            } => Ok((status, diagnostics)),
             CtlResponse::Error { message, .. } => Err(message),
             other => Err(format!("unexpected ctl response: {other:?}")),
         }
@@ -580,6 +709,49 @@ mod tests {
         let found = CtlClient::connect(&ctx).await.expect("fallback socket");
         assert_eq!(found.socket(), live_sock);
         drop(listener);
+        let _ = std::fs::remove_dir_all(&ctl_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn connect_all_returns_live_sockets_and_cleans_dead_ones() {
+        let dir = std::env::temp_dir().join(format!("rodeo-ctl-all-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut env = hc::Env::new();
+        env.set("HOME", &dir);
+        env.set("XDG_RUNTIME_DIR", &dir);
+        env.set("UID", "501");
+        let paths = config::Paths::from_lookup(|k| env.get(k).map(ToOwned::to_owned));
+        let session = format!("ctlall-{}", std::process::id());
+        let ctl_dir = paths.ctl_dir(&session);
+        let _ = std::fs::remove_dir_all(&ctl_dir);
+        std::fs::create_dir_all(&ctl_dir).unwrap();
+
+        let dead = ctl_dir.join("111.sock");
+        std::fs::write(&dead, b"").unwrap();
+        let live1 = ctl_dir.join("222.sock");
+        let live2 = ctl_dir.join("333.sock");
+        let _l1 = UnixListener::bind(&live1).unwrap();
+        let _l2 = UnixListener::bind(&live2).unwrap();
+        env.set(config::CTL_SOCKET_ENV, &live1);
+
+        let ctx = CliContext {
+            session,
+            machine: None,
+            env,
+            paths,
+            config: config::Config::default(),
+        };
+        let found = CtlClient::connect_all(&ctx).await;
+        assert_eq!(found.len(), 2);
+        let found_paths: std::collections::HashSet<_> = found
+            .into_iter()
+            .map(|c| c.socket().to_path_buf())
+            .collect();
+        assert!(found_paths.contains(&live1));
+        assert!(found_paths.contains(&live2));
+        assert!(!dead.exists(), "dead socket should be cleaned");
         let _ = std::fs::remove_dir_all(&ctl_dir);
         let _ = std::fs::remove_dir_all(&dir);
     }

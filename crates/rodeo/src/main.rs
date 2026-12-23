@@ -81,6 +81,14 @@ fn run_api(
             });
             eprintln!("{payload}");
         }
+        CliOutcome::Failure { stdout, stderr } => {
+            if let Some(out) = stdout {
+                print!("{out}");
+            }
+            if let Some(err) = stderr {
+                eprint!("{err}");
+            }
+        }
         CliOutcome::UsageError(message) => {
             eprintln!("{message}");
         }

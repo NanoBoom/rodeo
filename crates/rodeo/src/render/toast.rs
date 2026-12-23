@@ -119,11 +119,13 @@ fn card(app: &App, buf: &mut Buffer, area: Rect, notice: &Notice, offset: u16) -
     let body = Some(notice.body.as_str()).filter(|b| !b.is_empty());
     let card_width = (width(&notice.title).max(body.map_or(0, width)) + 6).min(area.width);
     let card_height: u16 = if body.is_some() { 4 } else { 3 };
-    let position = if notice.target.is_some() {
-        app.config.ui.toast.herdr.position
-    } else {
-        ToastPosition::TopRight
-    };
+    let position = notice.position.unwrap_or_else(|| {
+        if notice.target.is_some() {
+            app.config.ui.toast.herdr.position
+        } else {
+            ToastPosition::TopRight
+        }
+    });
     let x = match position {
         ToastPosition::TopLeft | ToastPosition::BottomLeft => area.x,
         ToastPosition::TopRight | ToastPosition::BottomRight => {
