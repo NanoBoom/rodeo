@@ -3,8 +3,8 @@ use serde_json::json;
 use crate::api::backend::{ViewBackend, default_view_snapshot};
 use crate::api::hc_ops::{
     WorkspaceBuildCtx, build_agent_info, build_layout_snapshot, build_pane_info, build_tab_info,
-    build_workspace_info, connect_hc, detect_all_workspace_worktrees, load_doc, load_meta,
-    load_terminals, view_active_space, view_active_tab, view_focused_pane,
+    build_workspace_info, connect_hc, detect_all_workspace_worktrees, load_doc, load_doc_terminals,
+    load_meta, view_active_space, view_active_tab, view_focused_pane,
 };
 use crate::api::metadata::now_ms;
 use crate::api::{CliContext, CliOutcome};
@@ -41,10 +41,9 @@ async fn snapshot(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         Err(e) => return e.into_outcome(id),
     };
     let is_remote = ctx.machine.is_some();
-    let (doc_res, meta_res, term_res, view) = tokio::join!(
+    let (doc_res, meta_res, view) = tokio::join!(
         load_doc(&client, ctx.machine.as_deref()),
         load_meta(&client, ctx.machine.as_deref()),
-        load_terminals(&client, ctx.machine.as_deref()),
         async {
             if is_remote {
                 default_view_snapshot()
@@ -53,12 +52,13 @@ async fn snapshot(ctx: &CliContext, rest: &[String]) -> CliOutcome {
             }
         }
     );
-    let ((doc, _), (meta, _), terminals) = match (doc_res, meta_res, term_res) {
-        (Ok(d), Ok(m), Ok(t)) => (d, m, t),
-        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+    let ((doc, _), (meta, _)) = match (doc_res, meta_res) {
+        (Ok(d), Ok(m)) => (d, m),
+        (Err(e), _) | (_, Err(e)) => {
             return e.into_outcome(id);
         }
     };
+    let terminals = load_doc_terminals(&client, ctx.machine.as_deref(), &doc).await;
     let worktrees =
         detect_all_workspace_worktrees(&client, ctx.machine.as_deref(), &doc, &terminals).await;
     let home = if is_remote {

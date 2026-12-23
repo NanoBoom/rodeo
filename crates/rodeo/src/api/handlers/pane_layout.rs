@@ -6,8 +6,9 @@ use crate::api::backend::ViewBackend;
 use crate::api::hc_ops::{
     ApiErr, SpawnPaneSpec, WorkspaceBuildCtx, build_layout_snapshot, build_pane_info,
     build_tab_geom, build_tab_info, build_workspace_info, canonical_id, connect_hc, doc_edit_cas,
-    focus_pane_and_mark_seen, fresh_ids, gc_workspace_meta, hc_address, load_doc, load_meta,
-    load_terminals, parse_direction, parse_split_axis, resolve_new_cwd, resolve_pane_target,
+    focus_pane_and_mark_seen, fresh_ids, gc_workspace_meta, hc_address, load_doc,
+    load_doc_terminals, load_meta, load_space_terminals, load_terminal, load_terminal_map,
+    needs_live_cwd, parse_direction, parse_split_axis, resolve_new_cwd, resolve_pane_target,
     spawn_pane_terminal, view_focused_pane,
 };
 use crate::api::metadata::now_ms;
@@ -151,10 +152,21 @@ async fn list(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         )
         .into_outcome(id);
     }
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
-    let view = backend.get_view().await;
+    let (terminals, view) = tokio::join!(
+        async {
+            if let Some(ws) = &filter_ws {
+                load_space_terminals(
+                    &client,
+                    ctx.machine.as_deref(),
+                    doc.space(ws).expect("validated workspace"),
+                )
+                .await
+            } else {
+                load_doc_terminals(&client, ctx.machine.as_deref(), &doc).await
+            }
+        },
+        backend.get_view()
+    );
     let now = now_ms();
     let mut panes = Vec::new();
     for space in &doc.spaces {
@@ -197,9 +209,12 @@ async fn current(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         Ok(p) => p,
         Err(e) => return e.into_outcome(id),
     };
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
+    let terminals = load_terminal_map(
+        &client,
+        ctx.machine.as_deref(),
+        doc.pane(&pane_id).and_then(|l| l.node.address()),
+    )
+    .await;
     let info = build_pane_info(&doc, &terminals, &view, &pane_id, now_ms());
     CliOutcome::ok_json(id, json!({ "type": "pane_current", "pane": info }))
 }
@@ -228,10 +243,14 @@ async fn get(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         Ok(d) => d,
         Err(e) => return e.into_outcome(id),
     };
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
-    let view = backend.get_view().await;
+    let Some(loc) = doc.pane(&pane_id) else {
+        return ApiErr::new(err::PANE_NOT_FOUND, format!("pane '{pane_id}' not found"))
+            .into_outcome(id);
+    };
+    let (terminals, view) = tokio::join!(
+        load_terminal_map(&client, ctx.machine.as_deref(), loc.node.address()),
+        backend.get_view()
+    );
     let Some(info) = build_pane_info(&doc, &terminals, &view, &pane_id, now_ms()) else {
         return ApiErr::new(err::PANE_NOT_FOUND, format!("pane '{pane_id}' not found"))
             .into_outcome(id);
@@ -291,10 +310,11 @@ async fn process_info(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         Err(e) => return e.into_outcome(id),
     };
     let loc = doc.pane(&pane_id).expect("pane exists");
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
-    let term = loc.node.address().and_then(|a| terminals.get(a));
+    let term = match loc.node.address() {
+        Some(addr) => load_terminal(&client, ctx.machine.as_deref(), addr).await,
+        None => None,
+    };
+    let term = term.as_ref();
     let fg_procs: Vec<_> = term
         .and_then(|t| t.foreground.as_ref())
         .map(|f| {
@@ -550,15 +570,19 @@ async fn focus(ctx: &CliContext, rest: &[String]) -> CliOutcome {
                 }),
             );
         };
-        let terminals = load_terminals(&client, ctx.machine.as_deref())
-            .await
-            .unwrap_or_default();
-        let target_term = doc
-            .pane(&target_id)
-            .and_then(|l| l.node.address())
-            .and_then(|a| terminals.get(a));
-        if let Err(e) =
-            focus_pane_and_mark_seen(&client, &backend, ctx, &doc, &target_id, target_term).await
+        let target_term = match doc.pane(&target_id).and_then(|l| l.node.address()) {
+            Some(addr) => load_terminal(&client, ctx.machine.as_deref(), addr).await,
+            None => None,
+        };
+        if let Err(e) = focus_pane_and_mark_seen(
+            &client,
+            &backend,
+            ctx,
+            &doc,
+            &target_id,
+            target_term.as_ref(),
+        )
+        .await
         {
             return e.into_outcome(id);
         }
@@ -604,15 +628,19 @@ async fn focus(ctx: &CliContext, rest: &[String]) -> CliOutcome {
     let view = backend.get_view().await;
     let source_id = view_focused_pane(&doc, &view);
     let changed = source_id.as_deref() != Some(target_id.as_str());
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
-    let target_term = doc
-        .pane(&target_id)
-        .and_then(|l| l.node.address())
-        .and_then(|a| terminals.get(a));
-    if let Err(e) =
-        focus_pane_and_mark_seen(&client, &backend, ctx, &doc, &target_id, target_term).await
+    let target_term = match doc.pane(&target_id).and_then(|l| l.node.address()) {
+        Some(addr) => load_terminal(&client, ctx.machine.as_deref(), addr).await,
+        None => None,
+    };
+    if let Err(e) = focus_pane_and_mark_seen(
+        &client,
+        &backend,
+        ctx,
+        &doc,
+        &target_id,
+        target_term.as_ref(),
+    )
+    .await
     {
         return e.into_outcome(id);
     }
@@ -945,10 +973,14 @@ async fn rename(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         Ok(r) => r,
         Err(e) => return e.into_outcome(id),
     };
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
-    let view = backend.get_view().await;
+    let (terminals, view) = tokio::join!(
+        load_terminal_map(
+            &client,
+            ctx.machine.as_deref(),
+            doc.pane(&pane_id).and_then(|l| l.node.address()),
+        ),
+        backend.get_view()
+    );
     let info = build_pane_info(&doc, &terminals, &view, &pane_id, now_ms());
     CliOutcome::ok_json(id, json!({ "type": "pane_info", "pane": info }))
 }
@@ -1040,9 +1072,7 @@ async fn input(ctx: &CliContext, rest: &[String]) -> CliOutcome {
     if let Err(e) = client.label(&hc_addr, [("herdr.right-click", val)]).await {
         return ApiErr::new(err::HC_ERROR, e.to_string()).into_outcome(id);
     }
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
+    let terminals = load_terminal_map(&client, ctx.machine.as_deref(), Some(doc_addr)).await;
     let info = build_pane_info(&doc, &terminals, &view, &pane_id, now_ms());
     CliOutcome::ok_json(id, json!({ "type": "pane_info", "pane": info }))
 }
@@ -1204,9 +1234,11 @@ async fn split(ctx: &CliContext, rest: &[String]) -> CliOutcome {
     let ws_id = loc.space.id.clone();
     let tab_id = loc.tab.id.clone();
     let (_, _, new_pane_id) = fresh_ids(&doc);
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
+    let terminals = if needs_live_cwd(ctx, cwd) {
+        load_terminal_map(&client, ctx.machine.as_deref(), loc.node.address()).await
+    } else {
+        std::collections::BTreeMap::new()
+    };
     let resolved_cwd = resolve_new_cwd(
         ctx,
         &doc,
@@ -1227,7 +1259,7 @@ async fn split(ctx: &CliContext, rest: &[String]) -> CliOutcome {
     };
     let (target_c, new_c) = (target_pane.clone(), new_pane_id.clone());
     let ratio_val = ratio.unwrap_or(0.5);
-    let (updated_doc, _) = match spawn_pane_terminal(
+    let (updated_doc, new_doc_addr) = match spawn_pane_terminal(
         &client,
         &backend,
         ctx,
@@ -1260,10 +1292,10 @@ async fn split(ctx: &CliContext, rest: &[String]) -> CliOutcome {
             )
             .await;
     }
-    let view = backend.get_view().await;
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
+    let (view, terminals) = tokio::join!(
+        backend.get_view(),
+        load_terminal_map(&client, ctx.machine.as_deref(), Some(&new_doc_addr))
+    );
     let info = build_pane_info(&updated_doc, &terminals, &view, &new_pane_id, now_ms());
     CliOutcome::ok_json(id, json!({ "type": "pane_info", "pane": info }))
 }
@@ -1707,9 +1739,8 @@ async fn move_pane(ctx: &CliContext, rest: &[String]) -> CliOutcome {
     let moved = match outcome {
         Ok(m) => m,
         Err(reason) => {
-            let terminals = load_terminals(&client, ctx.machine.as_deref())
-                .await
-                .unwrap_or_default();
+            let terminals =
+                load_terminal_map(&client, ctx.machine.as_deref(), doc_addr.as_deref()).await;
             let pane_info = build_pane_info(&updated_doc, &terminals, &view, &pane_id, now_ms());
             return CliOutcome::ok_json(
                 id,
@@ -1734,10 +1765,10 @@ async fn move_pane(ctx: &CliContext, rest: &[String]) -> CliOutcome {
     let new_loc = updated_doc.pane(&pane_id).expect("moved pane exists");
     let new_ws = new_loc.space.id.clone();
     let new_tab = new_loc.tab.id.clone();
-    if let Some(addr) = doc_addr {
+    if let Some(addr) = &doc_addr {
         let _ = client
             .label(
-                &hc_address(&addr, ctx.machine.as_deref()),
+                &hc_address(addr, ctx.machine.as_deref()),
                 [
                     ("herdr.space", new_ws.as_str()),
                     ("herdr.tab", new_tab.as_str()),
@@ -1765,13 +1796,12 @@ async fn move_pane(ctx: &CliContext, rest: &[String]) -> CliOutcome {
             )
             .await;
     }
-    let view = backend.get_view().await;
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
-    let (meta, _) = load_meta(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
+    let (view, terminals, meta_res) = tokio::join!(
+        backend.get_view(),
+        load_terminal_map(&client, ctx.machine.as_deref(), doc_addr.as_deref()),
+        load_meta(&client, ctx.machine.as_deref())
+    );
+    let (meta, _) = meta_res.unwrap_or_default();
     let home = ctx.env_var("HOME").unwrap_or_default();
     let now = now_ms();
     let new_loc = updated_doc.pane(&pane_id).expect("moved pane exists");

@@ -5,7 +5,9 @@ use crate::api::backend::ViewBackend;
 use crate::api::hc_ops::{
     ApiErr, SpawnPaneSpec, build_pane_info, build_tab_info, canonical_id, connect_hc, doc_edit_cas,
     find_workspace_group_members, fresh_ids, gc_workspace_meta, hc_address, load_doc,
-    load_terminals, resolve_new_cwd, spawn_pane_terminal, view_active_space,
+    load_doc_terminals, load_space_terminals, load_spaces_first_terminals, load_tab_terminals,
+    load_terminal_map, needs_live_cwd, resolve_new_cwd, spawn_pane_terminal, view_active_space,
+    view_focused_pane,
 };
 use crate::api::metadata::now_ms;
 use crate::api::{ArgCursor, ArgItem, CliContext, CliOutcome, ViewMutation, err};
@@ -90,10 +92,21 @@ async fn list(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         )
         .into_outcome(id);
     }
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
-    let view = backend.get_view().await;
+    let (terminals, view) = tokio::join!(
+        async {
+            if let Some(ws) = &filter_ws {
+                load_space_terminals(
+                    &client,
+                    ctx.machine.as_deref(),
+                    doc.space(ws).expect("validated workspace"),
+                )
+                .await
+            } else {
+                load_doc_terminals(&client, ctx.machine.as_deref(), &doc).await
+            }
+        },
+        backend.get_view()
+    );
     let mut tabs = Vec::new();
     for space in &doc.spaces {
         if let Some(ws) = &filter_ws
@@ -218,9 +231,13 @@ async fn create(ctx: &CliContext, rest: &[String]) -> CliOutcome {
                 .into_outcome(id);
         }
     };
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
+    let terminals = if needs_live_cwd(ctx, cwd) {
+        let focused_addr = view_focused_pane(&doc, &view)
+            .and_then(|pid| doc.pane(&pid)?.node.address().map(str::to_owned));
+        load_terminal_map(&client, ctx.machine.as_deref(), focused_addr.as_deref()).await
+    } else {
+        std::collections::BTreeMap::new()
+    };
     let resolved_cwd = resolve_new_cwd(ctx, &doc, &terminals, &view, cwd, None, Some(&ws_id));
     let (_, tab_id, pane_id) = fresh_ids(&doc);
     let spec = SpawnPaneSpec {
@@ -233,7 +250,7 @@ async fn create(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         size: (view.area_width.max(2), view.area_height.max(1)),
     };
     let (ws_c, tab_c, pane_c, label_c) = (ws_id.clone(), tab_id.clone(), pane_id.clone(), label);
-    let (updated_doc, _) = match spawn_pane_terminal(
+    let (updated_doc, new_doc_addr) = match spawn_pane_terminal(
         &client,
         &backend,
         ctx,
@@ -269,10 +286,10 @@ async fn create(ctx: &CliContext, rest: &[String]) -> CliOutcome {
             )
             .await;
     }
-    let view = backend.get_view().await;
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
+    let (view, terminals) = tokio::join!(
+        backend.get_view(),
+        load_terminal_map(&client, ctx.machine.as_deref(), Some(&new_doc_addr))
+    );
     let space = updated_doc.space(&ws_id).expect("workspace exists");
     let tab = space.tab(&tab_id).expect("tab exists");
     let tab_info = build_tab_info(&updated_doc, &terminals, &view, space, tab);
@@ -316,10 +333,10 @@ async fn get(ctx: &CliContext, rest: &[String]) -> CliOutcome {
             .into_outcome(id);
     };
     let tab = space.tab(&tab_id).expect("tab exists in space");
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
-    let view = backend.get_view().await;
+    let (terminals, view) = tokio::join!(
+        load_tab_terminals(&client, ctx.machine.as_deref(), tab),
+        backend.get_view()
+    );
     let info = build_tab_info(&doc, &terminals, &view, space, tab);
     CliOutcome::ok_json(id, json!({ "type": "tab_info", "tab": info }))
 }
@@ -364,12 +381,12 @@ async fn focus(ctx: &CliContext, rest: &[String]) -> CliOutcome {
     {
         return ApiErr::new(err::HC_ERROR, e).into_outcome(id);
     }
-    let view = backend.get_view().await;
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
     let space = doc.space_of(&tab_id).expect("space exists");
     let tab = space.tab(&tab_id).expect("tab exists");
+    let (view, terminals) = tokio::join!(
+        backend.get_view(),
+        load_tab_terminals(&client, ctx.machine.as_deref(), tab)
+    );
     let info = build_tab_info(&doc, &terminals, &view, space, tab);
     CliOutcome::ok_json(id, json!({ "type": "tab_info", "tab": info }))
 }
@@ -406,12 +423,12 @@ async fn rename(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         Ok(r) => r,
         Err(e) => return e.into_outcome(id),
     };
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
-    let view = backend.get_view().await;
     let space = doc.space_of(&tab_id).expect("space exists");
     let tab = space.tab(&tab_id).expect("tab exists");
+    let (terminals, view) = tokio::join!(
+        load_tab_terminals(&client, ctx.machine.as_deref(), tab),
+        backend.get_view()
+    );
     let info = build_tab_info(&doc, &terminals, &view, space, tab);
     CliOutcome::ok_json(id, json!({ "type": "tab_info", "tab": info }))
 }
@@ -443,12 +460,9 @@ async fn close(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         return ApiErr::new(err::TAB_NOT_FOUND, format!("tab '{tab_id}' not found"))
             .into_outcome(id);
     };
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
-    if space.tabs.len() == 1
-        && ctx.config.ui.confirm_close
-        && find_workspace_group_members(
+    if space.tabs.len() == 1 && ctx.config.ui.confirm_close {
+        let terminals = load_spaces_first_terminals(&client, ctx.machine.as_deref(), &doc).await;
+        if find_workspace_group_members(
             &client,
             &doc,
             &terminals,
@@ -457,15 +471,16 @@ async fn close(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         )
         .await
         .is_some()
-    {
-        return ApiErr::new(
-            err::CONFIRMATION_REQUIRED,
-            format!(
-                "closing last tab '{tab_id}' would close parent worktree workspace '{}'",
-                space.id
-            ),
-        )
-        .into_outcome(id);
+        {
+            return ApiErr::new(
+                err::CONFIRMATION_REQUIRED,
+                format!(
+                    "closing last tab '{tab_id}' would close parent worktree workspace '{}'",
+                    space.id
+                ),
+            )
+            .into_outcome(id);
+        }
     }
     let tab_c = tab_id.clone();
     let (_, closed) = match doc_edit_cas(&client, ctx.machine.as_deref(), |doc| {

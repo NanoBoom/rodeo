@@ -9,8 +9,9 @@ use crate::api::backend::ViewBackend;
 use crate::api::hc_ops::{
     ApiErr, SpawnPaneSpec, WorkspaceBuildCtx, build_pane_info, build_tab_info,
     build_workspace_info, canonical_id, connect_hc, doc_edit_cas, fresh_ids, gc_workspace_meta,
-    hc_address, load_doc, load_meta, load_terminals, resolve_local_path, space_cwd,
-    spawn_pane_terminal, workspace_worktree_info,
+    hc_address, load_doc, load_meta, load_space_terminals, load_spaces_first_terminals,
+    load_terminal, load_terminal_map, resolve_local_path, space_cwd, spawn_pane_terminal,
+    workspace_worktree_info,
 };
 use crate::api::metadata::now_ms;
 use crate::api::schema::WorktreeInfo;
@@ -259,9 +260,7 @@ async fn list(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         Ok(d) => d,
         Err(e) => return e.into_outcome(id),
     };
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
+    let terminals = load_spaces_first_terminals(&client, ctx.machine.as_deref(), &doc).await;
     let (repo, source) =
         match resolve_source(&client, ctx, &doc, &terminals, workspace, cwd, trust).await {
             Ok(r) => r,
@@ -444,9 +443,19 @@ async fn create(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         Ok(d) => d,
         Err(e) => return e.into_outcome(id),
     };
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
+    let terminals = if let Some(ws_raw) = workspace
+        && let Ok(ws_id) = canonical_id(ws_raw, ctx.machine.as_deref())
+        && let Some(space) = doc.space(&ws_id)
+    {
+        load_terminal_map(
+            &client,
+            ctx.machine.as_deref(),
+            space.first_terminal().and_then(Node::address),
+        )
         .await
-        .unwrap_or_default();
+    } else {
+        BTreeMap::new()
+    };
     let (repo, _) =
         match resolve_source(&client, ctx, &doc, &terminals, workspace, cwd, trust).await {
             Ok(r) => r,
@@ -511,7 +520,7 @@ async fn create(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         label,
         checkout_path.clone(),
     );
-    let (updated_doc, _) = match spawn_pane_terminal(
+    let (updated_doc, new_doc_addr) = match spawn_pane_terminal(
         &client,
         &backend,
         ctx,
@@ -554,13 +563,12 @@ async fn create(ctx: &CliContext, rest: &[String]) -> CliOutcome {
             )
             .await;
     }
-    let view = backend.get_view().await;
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
-    let (meta, _) = load_meta(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
+    let (view, terminals, meta_res) = tokio::join!(
+        backend.get_view(),
+        load_terminal_map(&client, ctx.machine.as_deref(), Some(&new_doc_addr)),
+        load_meta(&client, ctx.machine.as_deref())
+    );
+    let (meta, _) = meta_res.unwrap_or_default();
     let home = ctx.env_var("HOME").unwrap_or_default();
     let now = now_ms();
     let bctx = WorkspaceBuildCtx {
@@ -742,9 +750,7 @@ async fn open(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         Ok(d) => d,
         Err(e) => return e.into_outcome(id),
     };
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
+    let mut terminals = load_spaces_first_terminals(&client, ctx.machine.as_deref(), &doc).await;
     let (repo, _) =
         match resolve_source(&client, ctx, &doc, &terminals, workspace, cwd, trust).await {
             Ok(r) => r,
@@ -789,26 +795,28 @@ async fn open(ctx: &CliContext, rest: &[String]) -> CliOutcome {
                 )
                 .await;
         }
-        let view = backend.get_view().await;
-        let (meta, _) = load_meta(&client, ctx.machine.as_deref())
-            .await
-            .unwrap_or_default();
-        let home = ctx.env_var("HOME").unwrap_or_default();
-        let now = now_ms();
-        let bctx = WorkspaceBuildCtx {
-            doc: &doc,
-            terminals: &terminals,
-            meta: &meta,
-            view: &view,
-            home: &home,
-            now_ms: now,
-        };
         let (idx, space) = doc
             .spaces
             .iter()
             .enumerate()
             .find(|(_, s)| s.id == existing_ws)
             .expect("existing space");
+        let (view, meta_res, ws_terminals) = tokio::join!(
+            backend.get_view(),
+            load_meta(&client, ctx.machine.as_deref()),
+            load_space_terminals(&client, ctx.machine.as_deref(), space)
+        );
+        let (meta, _) = meta_res.unwrap_or_default();
+        let home = ctx.env_var("HOME").unwrap_or_default();
+        let now = now_ms();
+        let bctx = WorkspaceBuildCtx {
+            doc: &doc,
+            terminals: &ws_terminals,
+            meta: &meta,
+            view: &view,
+            home: &home,
+            now_ms: now,
+        };
         let tab = &space.tabs[0];
         let root_pane = tab
             .panes()
@@ -821,8 +829,8 @@ async fn open(ctx: &CliContext, rest: &[String]) -> CliOutcome {
             json!({
                 "type": "worktree_opened",
                 "workspace": build_workspace_info(&bctx, space, idx + 1, Some(ws_wt)),
-                "tab": build_tab_info(&doc, &terminals, &view, space, tab),
-                "root_pane": build_pane_info(&doc, &terminals, &view, &root_pane, now),
+                "tab": build_tab_info(&doc, &ws_terminals, &view, space, tab),
+                "root_pane": build_pane_info(&doc, &ws_terminals, &view, &root_pane, now),
                 "worktree": to_worktree_info(checkout, &repo, &places),
                 "already_open": true,
             }),
@@ -846,7 +854,7 @@ async fn open(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         pane_id.clone(),
         checkout.path.clone(),
     );
-    let (updated_doc, _) = match spawn_pane_terminal(
+    let (updated_doc, new_doc_addr) = match spawn_pane_terminal(
         &client,
         &backend,
         ctx,
@@ -878,13 +886,15 @@ async fn open(ctx: &CliContext, rest: &[String]) -> CliOutcome {
             )
             .await;
     }
-    let view = backend.get_view().await;
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
-    let (meta, _) = load_meta(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
+    let (view, new_term, meta_res) = tokio::join!(
+        backend.get_view(),
+        load_terminal(&client, ctx.machine.as_deref(), &new_doc_addr),
+        load_meta(&client, ctx.machine.as_deref())
+    );
+    if let Some(term) = new_term {
+        terminals.insert(new_doc_addr, term);
+    }
+    let (meta, _) = meta_res.unwrap_or_default();
     let home = ctx.env_var("HOME").unwrap_or_default();
     let now = now_ms();
     let bctx = WorkspaceBuildCtx {
@@ -993,9 +1003,14 @@ async fn remove(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         Ok(d) => d,
         Err(e) => return e.into_outcome(id),
     };
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
+    let terminals = load_terminal_map(
+        &client,
+        ctx.machine.as_deref(),
+        doc.space(&ws_id)
+            .and_then(|s| s.first_terminal())
+            .and_then(Node::address),
+    )
+    .await;
     let (repo, _) =
         match resolve_source(&client, ctx, &doc, &terminals, Some(&ws_id), None, trust).await {
             Ok(r) => r,

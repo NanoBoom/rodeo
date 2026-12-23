@@ -6,8 +6,9 @@ use crate::api::hc_ops::{
     ApiErr, SpawnPaneSpec, WorkspaceBuildCtx, build_pane_info, build_tab_info,
     build_workspace_info, canonical_id, connect_hc, detect_all_workspace_worktrees,
     detect_workspace_worktree, doc_edit_cas, find_workspace_group_members, fresh_ids,
-    gc_workspace_meta, hc_address, load_doc, load_meta, load_terminals, meta_edit_cas,
-    resolve_new_cwd, spawn_pane_terminal,
+    gc_workspace_meta, hc_address, load_doc, load_doc_terminals, load_meta, load_space_terminals,
+    load_spaces_first_terminals, load_terminal_map, meta_edit_cas, needs_live_cwd, resolve_new_cwd,
+    spawn_pane_terminal, view_focused_pane,
 };
 use crate::api::metadata::{self, now_ms};
 use crate::api::{ArgCursor, ArgItem, CliContext, CliOutcome, ViewMutation, err};
@@ -57,17 +58,18 @@ async fn list(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         Err(e) => return e.into_outcome(id),
     };
     let backend = ViewBackend::connect(ctx).await;
-    let ((doc, _), (meta, _), terminals, view) = match (
-        load_doc(&client, ctx.machine.as_deref()).await,
-        load_meta(&client, ctx.machine.as_deref()).await,
-        load_terminals(&client, ctx.machine.as_deref()).await,
-        Ok::<_, ApiErr>(backend.get_view().await),
-    ) {
-        (Ok(d), Ok(m), Ok(t), Ok(v)) => (d, m, t, v),
-        (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
+    let (doc_res, meta_res, view) = tokio::join!(
+        load_doc(&client, ctx.machine.as_deref()),
+        load_meta(&client, ctx.machine.as_deref()),
+        backend.get_view()
+    );
+    let ((doc, _), (meta, _)) = match (doc_res, meta_res) {
+        (Ok(d), Ok(m)) => (d, m),
+        (Err(e), _) | (_, Err(e)) => {
             return e.into_outcome(id);
         }
     };
+    let terminals = load_doc_terminals(&client, ctx.machine.as_deref(), &doc).await;
     let worktrees =
         detect_all_workspace_worktrees(&client, ctx.machine.as_deref(), &doc, &terminals).await;
     let home = ctx.env_var("HOME").unwrap_or_default();
@@ -171,15 +173,21 @@ async fn create(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         Err(e) => return e.into_outcome(id),
     };
     let backend = ViewBackend::connect(ctx).await;
-    let (doc, _) = match load_doc(&client, ctx.machine.as_deref()).await {
+    let (doc_res, view) = tokio::join!(
+        load_doc(&client, ctx.machine.as_deref()),
+        backend.get_view()
+    );
+    let (doc, _) = match doc_res {
         Ok(d) => d,
         Err(e) => return e.into_outcome(id),
     };
-    let terminals = match load_terminals(&client, ctx.machine.as_deref()).await {
-        Ok(t) => t,
-        Err(e) => return e.into_outcome(id),
+    let terminals = if needs_live_cwd(ctx, cwd) {
+        let focused_addr = view_focused_pane(&doc, &view)
+            .and_then(|pid| doc.pane(&pid)?.node.address().map(str::to_owned));
+        load_terminal_map(&client, ctx.machine.as_deref(), focused_addr.as_deref()).await
+    } else {
+        std::collections::BTreeMap::new()
     };
-    let view = backend.get_view().await;
     let resolved_cwd = resolve_new_cwd(ctx, &doc, &terminals, &view, cwd, None, None);
     let folder = resolved_cwd.clone().unwrap_or_default();
     let (ws_id, tab_id, pane_id) = fresh_ids(&doc);
@@ -199,7 +207,7 @@ async fn create(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         label.clone(),
         folder.clone(),
     );
-    let (updated_doc, _addr) = match spawn_pane_terminal(
+    let (updated_doc, new_doc_addr) = match spawn_pane_terminal(
         &client,
         &backend,
         ctx,
@@ -231,13 +239,12 @@ async fn create(ctx: &CliContext, rest: &[String]) -> CliOutcome {
             )
             .await;
     }
-    let view = backend.get_view().await;
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
-    let (meta, _) = load_meta(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
+    let (view, terminals, meta_res) = tokio::join!(
+        backend.get_view(),
+        load_terminal_map(&client, ctx.machine.as_deref(), Some(&new_doc_addr)),
+        load_meta(&client, ctx.machine.as_deref())
+    );
+    let (meta, _) = meta_res.unwrap_or_default();
     let home = ctx.env_var("HOME").unwrap_or_default();
     let now = now_ms();
     let bctx = WorkspaceBuildCtx {
@@ -302,13 +309,12 @@ async fn get(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         )
         .into_outcome(id);
     };
-    let (meta, _) = load_meta(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
-    let view = backend.get_view().await;
+    let (meta_res, terminals, view) = tokio::join!(
+        load_meta(&client, ctx.machine.as_deref()),
+        load_space_terminals(&client, ctx.machine.as_deref(), space),
+        backend.get_view()
+    );
+    let (meta, _) = meta_res.unwrap_or_default();
     let wt_info =
         detect_workspace_worktree(&client, ctx.machine.as_deref(), space, &terminals).await;
     let home = ctx.env_var("HOME").unwrap_or_default();
@@ -368,13 +374,18 @@ async fn focus(ctx: &CliContext, rest: &[String]) -> CliOutcome {
     {
         return ApiErr::new(err::HC_ERROR, e).into_outcome(id);
     }
-    let view = backend.get_view().await;
-    let (meta, _) = load_meta(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
+    let (idx, space) = doc
+        .spaces
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.id == ws_id)
+        .expect("workspace exists");
+    let (view, meta_res, terminals) = tokio::join!(
+        backend.get_view(),
+        load_meta(&client, ctx.machine.as_deref()),
+        load_space_terminals(&client, ctx.machine.as_deref(), space)
+    );
+    let (meta, _) = meta_res.unwrap_or_default();
     let home = ctx.env_var("HOME").unwrap_or_default();
     let bctx = WorkspaceBuildCtx {
         doc: &doc,
@@ -384,12 +395,6 @@ async fn focus(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         home: &home,
         now_ms: now_ms(),
     };
-    let (idx, space) = doc
-        .spaces
-        .iter()
-        .enumerate()
-        .find(|(_, s)| s.id == ws_id)
-        .expect("workspace exists");
     let wt_info =
         detect_workspace_worktree(&client, ctx.machine.as_deref(), space, &terminals).await;
     let info = build_workspace_info(&bctx, space, idx + 1, wt_info);
@@ -434,13 +439,18 @@ async fn rename(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         Ok(r) => r,
         Err(e) => return e.into_outcome(id),
     };
-    let (meta, _) = load_meta(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
-    let view = backend.get_view().await;
+    let (idx, space) = doc
+        .spaces
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.id == ws_id)
+        .expect("workspace exists");
+    let (meta_res, terminals, view) = tokio::join!(
+        load_meta(&client, ctx.machine.as_deref()),
+        load_space_terminals(&client, ctx.machine.as_deref(), space),
+        backend.get_view()
+    );
+    let (meta, _) = meta_res.unwrap_or_default();
     let home = ctx.env_var("HOME").unwrap_or_default();
     let bctx = WorkspaceBuildCtx {
         doc: &doc,
@@ -450,12 +460,6 @@ async fn rename(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         home: &home,
         now_ms: now_ms(),
     };
-    let (idx, space) = doc
-        .spaces
-        .iter()
-        .enumerate()
-        .find(|(_, s)| s.id == ws_id)
-        .expect("workspace exists");
     let wt_info =
         detect_workspace_worktree(&client, ctx.machine.as_deref(), space, &terminals).await;
     let info = build_workspace_info(&bctx, space, idx + 1, wt_info);
@@ -653,9 +657,7 @@ async fn close(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         )
         .into_outcome(id);
     }
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
+    let terminals = load_spaces_first_terminals(&client, ctx.machine.as_deref(), &doc).await;
     let targets = if let Some(members) =
         find_workspace_group_members(&client, &doc, &terminals, ctx.machine.as_deref(), &ws_id)
             .await

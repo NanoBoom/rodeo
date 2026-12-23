@@ -10,7 +10,7 @@ use crate::api::attach;
 use crate::api::backend::ViewBackend;
 use crate::api::hc_ops::{
     ApiErr, build_agent_info, canonical_id, connect_hc, focus_pane_and_mark_seen, hc_address,
-    load_doc, load_terminals, parse_agent_target, write_pane_input,
+    load_doc, load_doc_terminals, load_terminal_map, parse_agent_target, write_pane_input,
 };
 use crate::api::metadata::{self, AgentNameLabel, LABEL_AGENT_NAME, now_ms};
 use crate::api::{ArgCursor, ArgItem, CliContext, CliOutcome, PaneInput, err};
@@ -102,10 +102,10 @@ async fn list(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         Ok(d) => d,
         Err(e) => return e.into_outcome(id),
     };
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
-    let view = backend.get_view().await;
+    let (terminals, view) = tokio::join!(
+        load_doc_terminals(&client, ctx.machine.as_deref(), &doc),
+        backend.get_view()
+    );
     let now = now_ms();
     let mut agents_out = Vec::new();
     for space in &doc.spaces {
@@ -140,14 +140,14 @@ async fn get(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         Ok(d) => d,
         Err(e) => return e.into_outcome(id),
     };
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
+    let (terminals, view) = tokio::join!(
+        load_doc_terminals(&client, ctx.machine.as_deref(), &doc),
+        backend.get_view()
+    );
     let pane_id = match parse_agent_target(&doc, &terminals, &rest[0], ctx.machine.as_deref()) {
         Ok(p) => p,
         Err(e) => return e.into_outcome(id),
     };
-    let view = backend.get_view().await;
     let info = build_agent_info(&doc, &terminals, &view, &pane_id, now_ms());
     CliOutcome::ok_json(id, json!({ "type": "agent_info", "agent": info }))
 }
@@ -175,10 +175,7 @@ async fn read(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         Ok(d) => d,
         Err(e) => return e.into_outcome(id),
     };
-    let terminals = match load_terminals(&client, ctx.machine.as_deref()).await {
-        Ok(t) => t,
-        Err(e) => return e.into_outcome(id),
-    };
+    let terminals = load_doc_terminals(&client, ctx.machine.as_deref(), &doc).await;
     let pane_id = match parse_agent_target(&doc, &terminals, target, ctx.machine.as_deref()) {
         Ok(p) => p,
         Err(e) => return e.into_outcome(id),
@@ -218,10 +215,7 @@ async fn send_keys(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         Ok(d) => d,
         Err(e) => return e.into_outcome(id),
     };
-    let terminals = match load_terminals(&client, ctx.machine.as_deref()).await {
-        Ok(t) => t,
-        Err(e) => return e.into_outcome(id),
-    };
+    let terminals = load_doc_terminals(&client, ctx.machine.as_deref(), &doc).await;
     let pane_id = match parse_agent_target(&doc, &terminals, target, ctx.machine.as_deref()) {
         Ok(p) => p,
         Err(e) => return e.into_outcome(id),
@@ -334,9 +328,7 @@ async fn prompt(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         Ok(d) => d,
         Err(e) => return e.into_outcome(id),
     };
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
+    let terminals = load_doc_terminals(&client, ctx.machine.as_deref(), &doc).await;
     let pane_id = match parse_agent_target(&doc, &terminals, target, ctx.machine.as_deref()) {
         Ok(p) => p,
         Err(e) => return e.into_outcome(id),
@@ -456,10 +448,10 @@ async fn prompt(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         }
     }
 
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
-    let view = backend.get_view().await;
+    let (terminals, view) = tokio::join!(
+        load_terminal_map(&client, ctx.machine.as_deref(), Some(&doc_addr)),
+        backend.get_view()
+    );
     let info = build_agent_info(&doc, &terminals, &view, &pane_id, now_ms());
     CliOutcome::ok_json(id, json!({ "type": "agent_prompted", "agent": info }))
 }
@@ -494,9 +486,7 @@ async fn rename(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         Ok(d) => d,
         Err(e) => return e.into_outcome(id),
     };
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
+    let terminals = load_doc_terminals(&client, ctx.machine.as_deref(), &doc).await;
     let pane_id = match parse_agent_target(&doc, &terminals, target, ctx.machine.as_deref()) {
         Ok(p) => p,
         Err(e) => return e.into_outcome(id),
@@ -538,10 +528,10 @@ async fn rename(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         return ApiErr::new(err::HC_ERROR, e.to_string()).into_outcome(id);
     }
 
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
-    let view = backend.get_view().await;
+    let (terminals, view) = tokio::join!(
+        load_terminal_map(&client, ctx.machine.as_deref(), Some(&doc_addr)),
+        backend.get_view()
+    );
     let info = build_agent_info(&doc, &terminals, &view, &pane_id, now_ms());
     CliOutcome::ok_json(id, json!({ "type": "agent_info", "agent": info }))
 }
@@ -566,9 +556,7 @@ async fn focus(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         Ok(d) => d,
         Err(e) => return e.into_outcome(id),
     };
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
+    let terminals = load_doc_terminals(&client, ctx.machine.as_deref(), &doc).await;
     let pane_id = match parse_agent_target(&doc, &terminals, &rest[0], ctx.machine.as_deref()) {
         Ok(p) => p,
         Err(e) => return e.into_outcome(id),
@@ -581,10 +569,10 @@ async fn focus(ctx: &CliContext, rest: &[String]) -> CliOutcome {
     if let Err(e) = focus_pane_and_mark_seen(&client, &backend, ctx, &doc, &pane_id, term).await {
         return e.into_outcome(id);
     }
-    let view = backend.get_view().await;
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
+    let (view, terminals) = tokio::join!(
+        backend.get_view(),
+        load_terminal_map(&client, ctx.machine.as_deref(), doc_addr.as_deref())
+    );
     let info = build_agent_info(&doc, &terminals, &view, &pane_id, now_ms());
     CliOutcome::ok_json(id, json!({ "type": "agent_info", "agent": info }))
 }
@@ -650,9 +638,7 @@ async fn wait(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         Ok(d) => d,
         Err(e) => return e.into_outcome(id),
     };
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
+    let terminals = load_doc_terminals(&client, ctx.machine.as_deref(), &doc).await;
     let pane_id = match parse_agent_target(&doc, &terminals, target, ctx.machine.as_deref()) {
         Ok(p) => p,
         Err(e) => return e.into_outcome(id),
@@ -713,10 +699,10 @@ async fn wait(ctx: &CliContext, rest: &[String]) -> CliOutcome {
             None => return ApiErr::new(err::HC_ERROR, "event stream closed").into_outcome(id),
         }
     }
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
-    let view = backend.get_view().await;
+    let (terminals, view) = tokio::join!(
+        load_terminal_map(&client, ctx.machine.as_deref(), Some(&doc_addr)),
+        backend.get_view()
+    );
     let info = build_agent_info(&doc, &terminals, &view, &pane_id, now_ms());
     CliOutcome::ok_json(id, json!({ "type": "wait_matched", "agent": info }))
 }
@@ -751,7 +737,7 @@ async fn attach_cmd(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         Ok(d) => d,
         Err(e) => return e.into_outcome(id),
     };
-    let terminals = load_terminals(&client, None).await.unwrap_or_default();
+    let terminals = load_doc_terminals(&client, None, &doc).await;
     let pane_id = match parse_agent_target(&doc, &terminals, target, None) {
         Ok(p) => p,
         Err(e) => return e.into_outcome(id),
@@ -889,9 +875,7 @@ async fn start(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         return ApiErr::new(err::INVALID_TARGET, "pane is not a terminal").into_outcome(id);
     };
     let hc_addr = hc_address(&doc_addr, ctx.machine.as_deref());
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
+    let terminals = load_doc_terminals(&client, ctx.machine.as_deref(), &doc).await;
     for term in terminals.values() {
         if let Some(det) = agents::detect(term, None)
             && metadata::active_agent_name(term, &det).as_deref() == Some(name.as_str())
@@ -1084,10 +1068,10 @@ async fn start(ctx: &CliContext, rest: &[String]) -> CliOutcome {
             .await;
     }
 
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
-    let view = backend.get_view().await;
+    let (terminals, view) = tokio::join!(
+        load_terminal_map(&client, ctx.machine.as_deref(), Some(&doc_addr)),
+        backend.get_view()
+    );
     let info = build_agent_info(&doc, &terminals, &view, &pane_id, now_ms());
     CliOutcome::ok_json(
         id,
@@ -1192,9 +1176,7 @@ async fn explain(ctx: &CliContext, rest: &[String]) -> CliOutcome {
         Ok(d) => d,
         Err(e) => return e.into_outcome(id),
     };
-    let terminals = load_terminals(&client, ctx.machine.as_deref())
-        .await
-        .unwrap_or_default();
+    let terminals = load_doc_terminals(&client, ctx.machine.as_deref(), &doc).await;
     let pane_id = match parse_agent_target(&doc, &terminals, &target, ctx.machine.as_deref()) {
         Ok(p) => p,
         Err(e) => return e.into_outcome(id),

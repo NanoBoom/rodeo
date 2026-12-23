@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use config::NewCwd;
 use doc::{Axis, Cell, Document, Node, Prefix, Space, Tab};
-use hc::{AttachOptions, ListParams, Output, RunParams, Size};
+use hc::{AttachOptions, Output, RunParams, Size};
 use ratatui::layout::Rect;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -213,56 +213,129 @@ pub async fn gc_workspace_meta(client: &hc::Client, on: Option<&str>, workspace_
     .await;
 }
 
-pub struct LoadedEnv {
-    pub client: hc::Client,
-    pub backend: ViewBackend,
-    pub doc: Document,
-    pub terminals: BTreeMap<String, hc::Terminal>,
-    pub view: ViewSnapshot,
-}
+const MAX_TERMINAL_GET_CONCURRENCY: usize = 32;
 
-impl LoadedEnv {
-    pub async fn load(ctx: &CliContext) -> Result<Self, ApiErr> {
-        let client = connect_hc(ctx).await?;
-        let backend = ViewBackend::connect(ctx).await;
-        let (doc, _) = load_doc(&client, ctx.machine.as_deref()).await?;
-        let terminals = load_terminals(&client, ctx.machine.as_deref()).await?;
-        let view = backend.get_view().await;
-        Ok(Self {
-            client,
-            backend,
-            doc,
-            terminals,
-            view,
-        })
-    }
-}
-
-/// Returns live terminals keyed by document-local terminal ID (`tN`).
-pub async fn load_terminals(
+/// Fetch a single live terminal record by document-local ID (`tN`).
+///
+/// Filters by `Terminal::is_live` so finished records returned by `terminal.get`
+/// match `terminal.list` (with `all: false`).
+pub async fn load_terminal(
     client: &hc::Client,
     on: Option<&str>,
-) -> Result<BTreeMap<String, hc::Terminal>, ApiErr> {
-    let list = client
-        .list(&ListParams::default())
-        .await
-        .map_err(|e| ApiErr::new(err::HC_ERROR, format!("terminal.list failed: {e}")))?;
+    doc_addr: &str,
+) -> Option<hc::Terminal> {
+    if doc_addr.is_empty() {
+        return None;
+    }
+    let addr = hc_address(doc_addr, on);
+    client.get(&addr).await.ok().filter(hc::Terminal::is_live)
+}
+
+/// Fetch a single optional live terminal record keyed by its document-local ID (`tN`).
+pub async fn load_terminal_map(
+    client: &hc::Client,
+    on: Option<&str>,
+    doc_addr: Option<&str>,
+) -> BTreeMap<String, hc::Terminal> {
     let mut map = BTreeMap::new();
-    for term in list.terminals {
-        let (term_machine, local_id) = split_id(&term.address);
-        if on.is_some() {
-            if term_machine != on {
-                continue;
+    if let Some(addr) = doc_addr
+        && let Some(term) = load_terminal(client, on, addr).await
+    {
+        map.insert(addr.to_owned(), term);
+    }
+    map
+}
+
+/// Fetch live terminals for the given document-local IDs (`tN`) via concurrent `terminal.get`,
+/// avoiding `terminal.list` broadcasts across unrelated remote machines.
+pub async fn load_terminals_for_addrs<I, S>(
+    client: &hc::Client,
+    on: Option<&str>,
+    addrs: I,
+) -> BTreeMap<String, hc::Terminal>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let unique: BTreeSet<String> = addrs
+        .into_iter()
+        .map(Into::into)
+        .filter(|a| !a.is_empty())
+        .collect();
+    let mut map = BTreeMap::new();
+    if unique.is_empty() {
+        return map;
+    }
+    if unique.len() == 1 {
+        let addr = unique.into_iter().next().expect("non-empty");
+        if let Some(term) = load_terminal(client, on, &addr).await {
+            map.insert(addr, term);
+        }
+        return map;
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for doc_addr in unique {
+        while set.len() >= MAX_TERMINAL_GET_CONCURRENCY {
+            if let Some(Ok(Some((addr, term)))) = set.join_next().await {
+                map.insert(addr, term);
             }
-            map.insert(local_id.to_owned(), term);
-        } else {
-            if term_machine.is_some() {
-                continue;
-            }
-            map.insert(term.address.clone(), term);
+        }
+        let client = client.clone();
+        let on = on.map(str::to_owned);
+        set.spawn(async move {
+            load_terminal(&client, on.as_deref(), &doc_addr)
+                .await
+                .map(|term| (doc_addr, term))
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some((addr, term))) = res {
+            map.insert(addr, term);
         }
     }
-    Ok(map)
+    map
+}
+
+pub async fn load_doc_terminals(
+    client: &hc::Client,
+    on: Option<&str>,
+    doc: &Document,
+) -> BTreeMap<String, hc::Terminal> {
+    load_terminals_for_addrs(client, on, doc.addresses()).await
+}
+
+pub async fn load_space_terminals(
+    client: &hc::Client,
+    on: Option<&str>,
+    space: &Space,
+) -> BTreeMap<String, hc::Terminal> {
+    load_terminals_for_addrs(client, on, space.addresses()).await
+}
+
+pub async fn load_tab_terminals(
+    client: &hc::Client,
+    on: Option<&str>,
+    tab: &Tab,
+) -> BTreeMap<String, hc::Terminal> {
+    load_terminals_for_addrs(client, on, tab.addresses()).await
+}
+
+pub async fn load_spaces_first_terminals(
+    client: &hc::Client,
+    on: Option<&str>,
+    doc: &Document,
+) -> BTreeMap<String, hc::Terminal> {
+    let addrs = doc.spaces.iter().filter_map(|s| {
+        s.first_terminal()
+            .and_then(Node::address)
+            .map(str::to_owned)
+    });
+    load_terminals_for_addrs(client, on, addrs).await
+}
+
+pub fn needs_live_cwd(ctx: &CliContext, explicit_cwd: Option<&str>) -> bool {
+    explicit_cwd.is_none_or(|s| s.trim().is_empty())
+        && matches!(ctx.config.terminal.new_cwd, NewCwd::Follow)
 }
 
 /// Enforces the `--machine` ID contract: bare IDs or matching `<machine>/<id>` are normalized to bare IDs;
@@ -1296,28 +1369,46 @@ pub async fn find_workspace_group_members(
         return None;
     }
     let key = repo.key();
-    let mut members = vec![workspace_id.to_owned()];
-    for space in &doc.spaces {
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, space) in doc.spaces.iter().enumerate() {
         if space.id == workspace_id {
             continue;
         }
         let Some(cwd) = space_cwd(space, terminals) else {
             continue;
         };
-        let p = crate::worktree::look_params(cwd, on.map(str::to_owned), false);
-        if let Ok(exec) = client.exec(&p).await
-            && exec.success()
-            && let Some(other) = crate::worktree::parse_look(&String::from_utf8_lossy(&exec.stdout))
-            && other.key() == key
-        {
-            if !other.linked() {
+        let space_id = space.id.clone();
+        let client = client.clone();
+        let on = on.map(str::to_owned);
+        let key = key.clone();
+        set.spawn(async move {
+            let p = crate::worktree::look_params(cwd, on, false);
+            let exec = client.exec(&p).await.ok()?;
+            if !exec.success() {
+                return None;
+            }
+            let other = crate::worktree::parse_look(&String::from_utf8_lossy(&exec.stdout))?;
+            (other.key() == key).then(|| (idx, space_id, other.linked()))
+        });
+    }
+    let mut linked_members = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some((idx, space_id, linked))) = res {
+            if !linked {
                 // Multiple parent workspaces for the same repo close one at a time (matches groups::close_group).
                 return None;
             }
-            members.push(space.id.clone());
+            linked_members.push((idx, space_id));
         }
     }
-    (members.len() > 1).then_some(members)
+    if linked_members.is_empty() {
+        return None;
+    }
+    linked_members.sort_by_key(|(idx, _)| *idx);
+    let mut members = Vec::with_capacity(linked_members.len() + 1);
+    members.push(workspace_id.to_owned());
+    members.extend(linked_members.into_iter().map(|(_, id)| id));
+    Some(members)
 }
 
 pub fn space_cwd(space: &Space, terminals: &BTreeMap<String, hc::Terminal>) -> Option<String> {
@@ -1533,5 +1624,68 @@ mod tests {
             resolve_new_cwd(&remote, &doc, &terminals, &view, Some("~/proj"), None, None),
             Some("~/proj".to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn load_terminals_for_addrs_filters_finished_and_deduplicates() {
+        let core = hc::TestCore::start().await;
+        let client = core.client().await;
+        let live1 = client
+            .run(&RunParams {
+                line: Some("sleep 30".into()),
+                ..RunParams::default()
+            })
+            .await
+            .expect("spawn live1");
+        let live2 = client
+            .run(&RunParams {
+                line: Some("sleep 30".into()),
+                ..RunParams::default()
+            })
+            .await
+            .expect("spawn live2");
+        let dead = client
+            .run(&RunParams {
+                line: Some("sleep 30".into()),
+                ..RunParams::default()
+            })
+            .await
+            .expect("spawn dead");
+        client.kill(&dead.address).await.expect("kill dead");
+
+        assert!(load_terminal(&client, None, &live1.address).await.is_some());
+        assert!(load_terminal(&client, None, &dead.address).await.is_none());
+        assert!(load_terminal(&client, None, "t99999").await.is_none());
+        assert!(load_terminal(&client, None, "").await.is_none());
+
+        let loaded = load_terminals_for_addrs(
+            &client,
+            None,
+            [
+                live1.address.as_str(),
+                live1.address.as_str(),
+                live2.address.as_str(),
+                dead.address.as_str(),
+                "t99999",
+                "",
+            ],
+        )
+        .await;
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded.contains_key(&live1.address));
+        assert!(loaded.contains_key(&live2.address));
+        assert!(!loaded.contains_key(&dead.address));
+
+        let single = load_terminal_map(&client, None, Some(&live1.address)).await;
+        assert_eq!(single.len(), 1);
+        assert!(single.contains_key(&live1.address));
+        assert!(
+            load_terminal_map(&client, None, Some(&dead.address))
+                .await
+                .is_empty()
+        );
+
+        let _ = client.kill(&live1.address).await;
+        let _ = client.kill(&live2.address).await;
     }
 }
