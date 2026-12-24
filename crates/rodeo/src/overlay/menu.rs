@@ -143,6 +143,10 @@ impl Overlay for GlobalMenu {
         false
     }
 
+    fn wants_ascii_input(&self) -> bool {
+        true
+    }
+
     fn render(&mut self, area: Rect, buf: &mut Buffer, ctx: &Ctx<'_>) -> Option<Drawn> {
         let (w, h) = self.list.size(3, 0);
         let w = w.min(area.width.max(1));

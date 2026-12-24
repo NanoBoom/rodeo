@@ -202,7 +202,7 @@ rodeo reads `~/.config/rodeo/config.toml` with Herdr's schema. On first start it
 | `experimental.allow_nested` | match | Checks `HC_TERMINAL_ID` instead of `HERDR_ENV`. |
 | `experimental.pane_history` | hc | hc keeps screens. Accepted, ignored. |
 | `experimental.reveal_hidden_cursor_for_cjk_ime`, `cjk_ime_agents`, `cjk_ime_cursor_shape` | match | |
-| `experimental.switch_ascii_input_source_in_prefix` | dropped | Accepted, ignored. Herdr calls macOS Carbon input source APIs (TIS) over FFI and pumps the main run loop. rodeo denies `unsafe_code`, and the switch cannot be tested on the Linux build host. |
+| `experimental.switch_ascii_input_source_in_prefix` | partial | macOS only: switches to an ASCII-capable input source via Carbon TIS APIs inside a scoped `#[allow(unsafe_code)]` module and restores it on exit; no-op on Linux and other platforms. |
 
 ## CLI
 

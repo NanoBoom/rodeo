@@ -76,6 +76,26 @@ impl App {
             .any(|name| agent(name) == Some(kind))
     }
 
+    pub fn wants_ascii_input(&self) -> bool {
+        if self.popup.is_some() {
+            return false;
+        }
+        if let Some(overlay) = self.view.overlay.as_deref() {
+            return overlay.wants_ascii_input();
+        }
+        match self.view.mode {
+            crate::view::Mode::Prefix | crate::view::Mode::Navigate | crate::view::Mode::Resize => {
+                true
+            }
+            crate::view::Mode::Copy => self
+                .view
+                .copy
+                .as_ref()
+                .is_none_or(|copy| copy.prompt.is_none()),
+            crate::view::Mode::Terminal => false,
+        }
+    }
+
     pub fn ime_cursor(
         &self,
         address: &str,

@@ -15,6 +15,7 @@ pub mod host_input;
 pub mod ids;
 pub mod ime;
 pub mod input;
+pub mod input_source;
 pub mod layout;
 pub mod links;
 pub mod logging;

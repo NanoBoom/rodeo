@@ -161,6 +161,10 @@ impl Overlay for ContextMenu {
         false
     }
 
+    fn wants_ascii_input(&self) -> bool {
+        true
+    }
+
     fn render(&mut self, area: Rect, buf: &mut Buffer, ctx: &Ctx<'_>) -> Option<Drawn> {
         let rect = clamp(area, self.at.0, self.at.1, self.list.size(4, 14));
         self.list.render(buf, rect, ctx.palette);

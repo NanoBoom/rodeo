@@ -41,9 +41,9 @@ The settings overlay, <kbd>prefix+s</kbd>, writes the theme, the state marks, so
 | `[ui.sound]` | Sounds when an agent changes state. |
 | `[worktrees]` | The folder for new git worktrees. |
 | `[advanced]` | How much scrollback each pane keeps. |
-| `[experimental]` | Nested rodeo, and the cursor for CJK input methods. |
+| `[experimental]` | Nested rodeo, the cursor for CJK input methods, and ASCII input source switching in prefix mode (macOS). |
 
-rodeo reads these keys and does nothing with them, because `hc` does that work now: `onboarding`, `[session]`, `[server]`, `[update]`, `remote.manage_ssh_config`, `experimental.pane_history`. `experimental.switch_ascii_input_source_in_prefix` is also read and not used.
+rodeo reads these keys and does nothing with them, because `hc` does that work now: `onboarding`, `[session]`, `[server]`, `[update]`, `remote.manage_ssh_config`, `experimental.pane_history`.
 
 ## Themes
 

@@ -97,6 +97,10 @@ pub trait Overlay: std::any::Any {
     fn dims(&self) -> bool {
         true
     }
+
+    fn wants_ascii_input(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

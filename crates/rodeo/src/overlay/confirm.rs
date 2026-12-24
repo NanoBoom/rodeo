@@ -136,6 +136,10 @@ impl Overlay for ConfirmClose {
         Kind::ConfirmClose
     }
 
+    fn wants_ascii_input(&self) -> bool {
+        true
+    }
+
     fn render(&mut self, area: Rect, buf: &mut Buffer, ctx: &Ctx<'_>) -> Option<Drawn> {
         self.confirm.render(area, buf, ctx.palette)
     }

@@ -243,7 +243,8 @@ async fn drive(options: Options) -> std::io::Result<()> {
     let backend = rodeo::backend::HostBackend::new(pending.clone());
     let stdout = std::fs::File::from(std::io::stdout().as_fd().try_clone_to_owned()?);
     let host = rodeo::backend::Synced::new(pending, stdout);
-    let mut runner = Runner::new(options, backend, Box::new(host))?;
+    let mut runner = Runner::new(options, backend, Box::new(host))?
+        .with_input_source(Box::new(rodeo::input_source::SystemInputSource::default()));
     rodeo::host_input::start(runner.sender());
     let signals = runner.sender();
     tokio::task::spawn_local(async move {

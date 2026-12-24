@@ -737,6 +737,10 @@ impl Overlay for Worktree {
         self.action.kind()
     }
 
+    fn wants_ascii_input(&self) -> bool {
+        matches!(self.kind(), Kind::RemoveWorktree)
+    }
+
     fn render(&mut self, area: Rect, buf: &mut Buffer, ctx: &Ctx<'_>) -> Option<Drawn> {
         match self.state {
             State::Loading { .. } => None,

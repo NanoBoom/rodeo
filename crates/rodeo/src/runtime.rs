@@ -20,6 +20,8 @@ pub struct Runner<B: Backend> {
     rx: UnboundedReceiver<Msg>,
     tx: UnboundedSender<Msg>,
     last_draw: Option<Instant>,
+    input_source: Box<dyn crate::input_source::PrefixInputSource>,
+    ascii_input_active: bool,
 }
 
 impl<B: Backend> Runner<B>
@@ -53,7 +55,48 @@ where
             rx,
             tx,
             last_draw: None,
+            input_source: Box::new(crate::input_source::NoopInputSource),
+            ascii_input_active: false,
         })
+    }
+
+    #[must_use]
+    pub fn with_input_source(
+        mut self,
+        source: Box<dyn crate::input_source::PrefixInputSource>,
+    ) -> Self {
+        self.input_source = source;
+        self.ascii_input_active = false;
+        self.sync_input_source();
+        self
+    }
+
+    pub fn set_input_source(&mut self, source: Box<dyn crate::input_source::PrefixInputSource>) {
+        self.input_source.restore();
+        self.input_source = source;
+        self.ascii_input_active = false;
+        self.sync_input_source();
+    }
+
+    fn sync_input_source(&mut self) {
+        if !self.app.view.host_focused {
+            return;
+        }
+        let desired = self
+            .app
+            .config
+            .experimental
+            .switch_ascii_input_source_in_prefix
+            && self.app.wants_ascii_input();
+        if desired == self.ascii_input_active {
+            return;
+        }
+        self.ascii_input_active = desired;
+        if desired {
+            self.input_source.switch_to_ascii();
+        } else {
+            self.input_source.restore();
+        }
     }
 
     pub fn sender(&self) -> UnboundedSender<Msg> {
@@ -84,6 +127,7 @@ where
                             Err(_) => break,
                         }
                     }
+                    self.sync_input_source();
                 }
                 None => self.app.quit = true,
             },
@@ -100,6 +144,10 @@ where
 
     pub async fn run(&mut self) {
         while self.step().await {}
+        if self.ascii_input_active {
+            self.input_source.restore();
+            self.ascii_input_active = false;
+        }
         self.app.shutdown();
         self.flush();
         self.app.end_popup().await;
