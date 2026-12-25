@@ -15,7 +15,7 @@ use crate::input::Input;
 use crate::kitty::Images;
 use crate::render::{CursorShape, Renderer};
 use crate::rows::Rows;
-use crate::stream::{Found, Op, Scanner};
+use crate::stream::{Found, Op, PaneNav, Scanner};
 use crate::text;
 
 pub(crate) type Vt = libghostty_vt::Terminal<'static, 'static>;
@@ -33,6 +33,7 @@ pub enum Event {
     Cwd(String),
     Clipboard(String),
     Notify { title: String, body: String },
+    PaneNav(PaneNav),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,6 +155,9 @@ impl Terminal {
                 }
                 Op::Found(Found::Reply(reply)) => {
                     self.effects.borrow_mut().replies.extend_from_slice(&reply);
+                }
+                Op::Found(Found::PaneNav(nav)) => {
+                    self.effects.borrow_mut().events.push(Event::PaneNav(nav));
                 }
                 Op::Reset => {
                     let _ = self.vt.set_mode(Mode::GRAPHEME_CLUSTER, true);

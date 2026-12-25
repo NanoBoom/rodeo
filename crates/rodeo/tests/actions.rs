@@ -34,8 +34,8 @@ fn app() -> App {
     app_with_config("[ui]\nconfirm_close = false\n")
 }
 
-fn app_with_config(toml: &str) -> App {
-    let dir = std::env::temp_dir().join(format!("rodeo-actions-{}", std::process::id()));
+fn new_app(toml: &str, tag: &str) -> App {
+    let dir = std::env::temp_dir().join(format!("rodeo-actions-{tag}-{}", std::process::id()));
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(
         Options {
@@ -55,6 +55,11 @@ fn app_with_config(toml: &str) -> App {
         tx,
     );
     app.screen = Rect::new(0, 0, 120, 40);
+    app
+}
+
+fn app_with_config(toml: &str) -> App {
+    let mut app = new_app(toml, "local");
     let slot = &mut app.machines.iter_mut().next().expect("local").slot;
     assert!(slot.command().is_some());
     slot.read_done(Ok((doc().to_value(), 1)));
@@ -328,4 +333,221 @@ fn pane_nav_passthrough_forwards_only_direct_keys_for_matching_foreground() {
     ))));
     assert_eq!(focused(&app), "pa");
     assert!(app.panes.get("t2").expect("t2").queued().is_empty());
+}
+
+fn remote_app_with_config(toml: &str) -> App {
+    let mut app = new_app(toml, "remote");
+    app.machines.update(vec![hc::MachineView {
+        name: "cc2".into(),
+        state: "connected".into(),
+        temporary: false,
+        ..hc::MachineView::default()
+    }]);
+    let mut rdoc = Document::default();
+    let mut tab = Tab::new("tb1", "", Node::terminal("pa", "t1"));
+    tab.root
+        .children_mut()
+        .expect("a row")
+        .push(Node::terminal("pb", "t2"));
+    rdoc.new_space("sp1", "remote", "/r", tab).expect("a space");
+    let local_slot = &mut app.machines.get_mut(None).expect("local").slot;
+    assert!(local_slot.command().is_some());
+    local_slot.read_done(Ok((Document::default().to_value(), 1)));
+    let remote_slot = &mut app.machines.get_mut(Some("cc2")).expect("cc2").slot;
+    assert!(remote_slot.command().is_some());
+    remote_slot.read_done(Ok((rdoc.to_value(), 1)));
+    app.after_docs();
+    app
+}
+
+fn term_with_fg(address: &str, name: &str) -> hc::Terminal {
+    hc::Terminal {
+        address: address.to_owned(),
+        state: "live".to_owned(),
+        cols: 60,
+        rows: 30,
+        foreground: Some(hc::Foreground {
+            pid: 42,
+            name: name.to_owned(),
+            argv: vec![format!("/opt/homebrew/bin/{name}")],
+            cwd: "/r".to_owned(),
+        }),
+        ..hc::Terminal::default()
+    }
+}
+
+fn set_remote_terminals(app: &mut App, fg1: &str, fg2: &str) {
+    app.terminals = hc::Terminals::new(
+        hc::Snapshot {
+            seq: 1,
+            terminals: vec![term_with_fg("cc2/t1", fg1), term_with_fg("cc2/t2", fg2)],
+        },
+        &hc::Filter::default(),
+    );
+    app.sync_panes();
+}
+
+fn send_osc(app: &mut App, address: &str, seq: &[u8]) {
+    app.handle(rodeo::app::Msg::Output {
+        address: address.to_owned(),
+        attach: 0,
+        output: Some(hc::Output::Bytes(seq.to_vec().into())),
+    });
+}
+
+fn remote_weight(app: &App, index: usize) -> f32 {
+    let rdoc = app.machines.get(Some("cc2")).expect("cc2").slot.doc();
+    match rdoc.spaces[0].tabs[0].root.children()[index].size {
+        Some(Size::Weight { weight }) => weight,
+        None => 1.0,
+        other => panic!("unexpected size: {other:?}"),
+    }
+}
+
+#[test]
+fn osc_7578_controls_remote_pane_focus_wrap_unzoom_and_resize() {
+    let mut app = remote_app_with_config(
+        "[ui]\nconfirm_close = false\n[keys]\n\
+         pane_nav_at_edge = \"wrap\"\n\
+         pane_nav_unzoom = true\n\
+         pane_nav_passthrough = [\"nvim\"]\n",
+    );
+    set_remote_terminals(&mut app, "nvim", "nvim");
+    assert_eq!(focused(&app), "cc2/pa");
+
+    // Focus right moves to cc2/pb; focus right again wraps to cc2/pa.
+    send_osc(&mut app, "cc2/t1", b"\x1b]7578;rodeo;focus;right\x07");
+    assert_eq!(focused(&app), "cc2/pb");
+    send_osc(&mut app, "cc2/t2", b"\x1b]7578;rodeo;focus;right\x1b\\");
+    assert_eq!(focused(&app), "cc2/pa");
+
+    // Explicit unzoom clears zoom without changing focus.
+    app.run_action(Action::Zoom);
+    assert!(app.view.is_zoomed("cc2/tb1"));
+    send_osc(&mut app, "cc2/t1", b"\x1b]7578;rodeo;unzoom\x07");
+    assert!(!app.view.is_zoomed("cc2/tb1"));
+    assert_eq!(focused(&app), "cc2/pa");
+
+    // Focus with pane_nav_unzoom clears zoom and moves focus.
+    app.run_action(Action::Zoom);
+    assert!(app.view.is_zoomed("cc2/tb1"));
+    send_osc(&mut app, "cc2/t1", b"\x1b]7578;rodeo;focus;right\x07");
+    assert!(!app.view.is_zoomed("cc2/tb1"));
+    assert_eq!(focused(&app), "cc2/pb");
+    send_osc(&mut app, "cc2/t2", b"\x1b]7578;rodeo;focus;left\x07");
+    assert_eq!(focused(&app), "cc2/pa");
+
+    // Default resize step applies when amount is omitted.
+    let w0 = remote_weight(&app, 0);
+    send_osc(&mut app, "cc2/t1", b"\x1b]7578;rodeo;resize;right\x07");
+    let w_default = remote_weight(&app, 0);
+    let default_delta = w_default - w0;
+    assert!(
+        default_delta > 0.0,
+        "expected growth, got {w0} -> {w_default}"
+    );
+
+    // Explicit small resize amount produces a smaller delta than default.
+    send_osc(
+        &mut app,
+        "cc2/t1",
+        b"\x1b]7578;rodeo;resize;right;0.0300\x07",
+    );
+    let w_small = remote_weight(&app, 0);
+    let small_delta = w_small - w_default;
+    assert!(small_delta > 0.0 && small_delta < default_delta);
+
+    // Explicit larger resize amount produces a larger delta than default.
+    send_osc(
+        &mut app,
+        "cc2/t1",
+        b"\x1b]7578;rodeo;resize;left;0.1500\x1b\\",
+    );
+    let w_large = remote_weight(&app, 0);
+    let large_delta = w_small - w_large;
+    assert!(large_delta > default_delta);
+}
+
+#[test]
+fn osc_7578_allows_recent_nav_passthrough_window() {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use rodeo::app::Msg;
+
+    let mut app = remote_app_with_config(
+        "[ui]\nconfirm_close = false\n[keys]\n\
+         focus_pane_right = [\"prefix+l\", \"ctrl+l\"]\n\
+         pane_nav_passthrough = [\"nvim\"]\n",
+    );
+    set_remote_terminals(&mut app, "nvim", "zsh");
+
+    // Direct passthrough key while foreground matches nvim records last_nav_passthrough.
+    app.handle(Msg::Host(Event::Key(KeyEvent::new(
+        KeyCode::Char('l'),
+        KeyModifiers::CONTROL,
+    ))));
+    assert_eq!(focused(&app), "cc2/pa");
+    assert!(!app.panes.get("cc2/t1").expect("cc2/t1").queued().is_empty());
+
+    // Even if foreground switches to zsh, the 1s passthrough window permits OSC nav.
+    set_remote_terminals(&mut app, "zsh", "zsh");
+    send_osc(&mut app, "cc2/t1", b"\x1b]7578;rodeo;focus;right\x07");
+    assert_eq!(focused(&app), "cc2/pb");
+}
+
+#[test]
+fn osc_7578_rejects_background_non_passthrough_and_non_terminal_states() {
+    let mut app = remote_app_with_config(
+        "[ui]\nconfirm_close = false\n[keys]\npane_nav_passthrough = [\"nvim\"]\n",
+    );
+    set_remote_terminals(&mut app, "zsh", "nvim");
+    assert_eq!(focused(&app), "cc2/pa");
+
+    // Background pane (even with nvim foreground) is rejected.
+    send_osc(&mut app, "cc2/t2", b"\x1b]7578;rodeo;focus;left\x07");
+    assert_eq!(focused(&app), "cc2/pa");
+
+    // Focused non-passthrough pane (zsh) without recent passthrough is rejected.
+    send_osc(&mut app, "cc2/t1", b"\x1b]7578;rodeo;focus;right\x07");
+    assert_eq!(focused(&app), "cc2/pa");
+
+    // Switch focused pane to nvim so only mode/overlay/popup guards block.
+    set_remote_terminals(&mut app, "nvim", "nvim");
+
+    for mode in [Mode::Prefix, Mode::Navigate, Mode::Resize, Mode::Copy] {
+        app.view.mode = mode;
+        send_osc(&mut app, "cc2/t1", b"\x1b]7578;rodeo;focus;right\x07");
+        assert_eq!(focused(&app), "cc2/pa", "rejected in mode {mode:?}");
+    }
+    app.view.mode = Mode::Terminal;
+
+    // Overlay open rejects OSC nav.
+    app.run_action(Action::Help);
+    assert!(app.view.overlay.is_some());
+    send_osc(&mut app, "cc2/t1", b"\x1b]7578;rodeo;focus;right\x07");
+    assert_eq!(focused(&app), "cc2/pa");
+    app.view.overlay = None;
+
+    // Sanity check: once back in clean Terminal mode, the same OSC succeeds.
+    send_osc(&mut app, "cc2/t1", b"\x1b]7578;rodeo;focus;right\x07");
+    assert_eq!(focused(&app), "cc2/pb");
+}
+
+#[test]
+fn osc_7578_multi_event_chunk_rechecks_focus_per_event() {
+    let mut app = remote_app_with_config(
+        "[ui]\nconfirm_close = false\n[keys]\npane_nav_passthrough = [\"nvim\"]\n",
+    );
+    set_remote_terminals(&mut app, "nvim", "nvim");
+    app.run_action(Action::Zoom);
+    assert!(app.view.is_zoomed("cc2/tb1"));
+
+    // First two events execute (unzoom, move focus to cc2/pb); the third event
+    // from the now-unfocused cc2/t1 must be rejected.
+    send_osc(
+        &mut app,
+        "cc2/t1",
+        b"\x1b]7578;rodeo;unzoom\x07\x1b]7578;rodeo;focus;right\x07\x1b]7578;rodeo;focus;left\x07",
+    );
+    assert!(!app.view.is_zoomed("cc2/tb1"));
+    assert_eq!(focused(&app), "cc2/pb");
 }

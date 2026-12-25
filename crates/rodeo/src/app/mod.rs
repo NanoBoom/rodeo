@@ -162,6 +162,7 @@ pub struct App {
     resume: Option<resume::Resume>,
     pub ctl: Option<crate::api::ctl::CtlHandle>,
     pub rodeo_meta: HashMap<Option<String>, crate::api::schema::RodeoMetaDoc>,
+    pub(crate) last_nav_passthrough: Option<(String, Instant)>,
 }
 
 const FEEDBACK: Duration = Duration::from_secs(2);
@@ -229,6 +230,7 @@ impl App {
             resume,
             ctl: None,
             rodeo_meta: HashMap::new(),
+            last_nav_passthrough: None,
             config,
         };
         for note in options.notes {

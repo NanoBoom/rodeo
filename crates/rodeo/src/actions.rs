@@ -636,14 +636,12 @@ impl App {
         self.view.mode = Mode::Copy;
     }
 
-    fn focus_direction(&mut self, direction: Direction) {
+    pub(crate) fn focus_direction(&mut self, direction: Direction) {
         let Some((tab, pane)) = self.focused_local() else {
             return;
         };
-        if self.config.keys.pane_nav_unzoom && self.view.is_zoomed(&tab) {
-            self.view.zoomed.remove(&tab);
-            self.view.reveal_tab = true;
-            self.relayout();
+        if self.config.keys.pane_nav_unzoom {
+            self.unzoom_focused();
         }
         let Some(geom) = self.geoms.get(&tab) else {
             return;
@@ -725,7 +723,21 @@ impl App {
         self.view.reveal_tab = true;
     }
 
+    pub(crate) fn unzoom_focused(&mut self) {
+        let Some(tab) = self.view.active_tab(&self.machines) else {
+            return;
+        };
+        if self.view.zoomed.remove(&tab) {
+            self.view.reveal_tab = true;
+            self.relayout();
+        }
+    }
+
     fn resize_focused(&mut self, direction: Direction) {
+        self.resize_focused_by(direction, None);
+    }
+
+    pub(crate) fn resize_focused_by(&mut self, direction: Direction, step: Option<f32>) {
         let Some((tab, pane)) = self.focused_local() else {
             return;
         };
@@ -740,10 +752,11 @@ impl App {
             .tab(&tab)
             .and_then(|t| t.machine.map(str::to_owned));
         let cell = self.cell();
+        let amount = step.unwrap_or(RESIZE_STEP);
         self.edit_quiet(
             machine.as_deref(),
             Rc::new(move |doc: &mut Document| {
-                doc.resize_pane(&pane, direction, RESIZE_STEP, |id| geom.rect_of(id), cell)
+                doc.resize_pane(&pane, direction, amount, |id| geom.rect_of(id), cell)
                     .map(|_| ())
             }),
         );

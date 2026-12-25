@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use crossterm::Command;
-use doc::{Cell, Document};
+use doc::{Cell, Direction, Document};
 use hc::{AttachOptions, Output};
 
 use super::{App, Msg};
@@ -12,10 +12,20 @@ use crate::ids::{is_pending, local, split};
 use crate::layout::{self, Chrome, SidebarWidth};
 use crate::panes::{Link, Pane};
 use crate::sync::Edit;
-use crate::view::Drag;
+use crate::view::{Drag, Mode};
 
 const HISTORY: usize = 2000;
 const EXIT_REASONS: [&str; 3] = ["exited", "killed", "finished"];
+const NAV_PASSTHROUGH_WINDOW: Duration = Duration::from_secs(1);
+
+const fn pane_nav_direction(dir: vt::PaneNavDirection) -> Direction {
+    match dir {
+        vt::PaneNavDirection::Left => Direction::Left,
+        vt::PaneNavDirection::Down => Direction::Down,
+        vt::PaneNavDirection::Up => Direction::Up,
+        vt::PaneNavDirection::Right => Direction::Right,
+    }
+}
 
 impl App {
     pub fn vt_options(&self) -> vt::Options {
@@ -300,6 +310,21 @@ impl App {
         }
     }
 
+    fn allow_osc_pane_nav(&self, address: &str) -> bool {
+        if self.view.mode != Mode::Terminal
+            || self.popup.is_some()
+            || self.view.overlay.is_some()
+            || self.focused_address().as_deref() != Some(address)
+        {
+            return false;
+        }
+        let recent = self
+            .last_nav_passthrough
+            .as_ref()
+            .is_some_and(|(addr, at)| addr == address && at.elapsed() <= NAV_PASSTHROUGH_WINDOW);
+        recent || self.should_passthrough_pane_nav()
+    }
+
     fn vt_events(&mut self, address: &str, events: Vec<vt::Event>) {
         for event in events {
             match event {
@@ -316,6 +341,22 @@ impl App {
                         if pane.notifications.len() > 32 {
                             pane.notifications.remove(0);
                         }
+                    }
+                }
+                vt::Event::PaneNav(nav) => {
+                    if !self.allow_osc_pane_nav(address) {
+                        continue;
+                    }
+                    match nav {
+                        vt::PaneNav::Focus(dir) => self.focus_direction(pane_nav_direction(dir)),
+                        vt::PaneNav::Resize {
+                            direction,
+                            amount_bps,
+                        } => self.resize_focused_by(
+                            pane_nav_direction(direction),
+                            amount_bps.map(|bps| f32::from(bps) / 10_000.0),
+                        ),
+                        vt::PaneNav::Unzoom => self.unzoom_focused(),
                     }
                 }
                 vt::Event::Cwd(_) => {}
@@ -515,5 +556,151 @@ impl App {
         if written.is_ok() {
             self.out.extend_from_slice(ansi.as_bytes());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use doc::{Node, Tab};
+    use ratatui::layout::Rect;
+
+    use crate::app::{HostInfo, Options};
+
+    fn remote_app(fg1: &str, fg2: &str) -> App {
+        let dir = std::env::temp_dir().join(format!("rodeo-attach-{}", std::process::id()));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let toml = "[ui]\nconfirm_close = false\n[keys]\npane_nav_passthrough = [\"nvim\"]\n";
+        let mut app = App::new(
+            Options {
+                env: hc::Env::new().with("HOME", "/home/me"),
+                config_path: dir.join("config.toml"),
+                prefs_path: dir.join("prefs.json"),
+                loaded: config::Config::parse(toml, &dir),
+                host: HostInfo {
+                    cell_px: (8, 16),
+                    ..HostInfo::default()
+                },
+                caller: None,
+                notes: Vec::new(),
+                hostname: "box".into(),
+                launch_dir: None,
+            },
+            tx,
+        );
+        app.screen = Rect::new(0, 0, 120, 40);
+        app.machines.update(vec![hc::MachineView {
+            name: "cc2".into(),
+            state: "connected".into(),
+            temporary: false,
+            ..hc::MachineView::default()
+        }]);
+        let mut rdoc = Document::default();
+        let mut tab = Tab::new("tb1", "", Node::terminal("pa", "t1"));
+        tab.root
+            .children_mut()
+            .expect("a row")
+            .push(Node::terminal("pb", "t2"));
+        rdoc.new_space("sp1", "remote", "/r", tab).expect("a space");
+        let local_slot = &mut app.machines.get_mut(None).expect("local").slot;
+        assert!(local_slot.command().is_some());
+        local_slot.read_done(Ok((Document::default().to_value(), 1)));
+        let remote_slot = &mut app.machines.get_mut(Some("cc2")).expect("cc2").slot;
+        assert!(remote_slot.command().is_some());
+        remote_slot.read_done(Ok((rdoc.to_value(), 1)));
+        app.after_docs();
+
+        let term_with_fg = |address: &str, name: &str| hc::Terminal {
+            address: address.to_owned(),
+            state: "live".to_owned(),
+            cols: 60,
+            rows: 30,
+            foreground: Some(hc::Foreground {
+                pid: 42,
+                name: name.to_owned(),
+                argv: vec![format!("/opt/homebrew/bin/{name}")],
+                cwd: "/r".to_owned(),
+            }),
+            ..hc::Terminal::default()
+        };
+        app.terminals = hc::Terminals::new(
+            hc::Snapshot {
+                seq: 1,
+                terminals: vec![term_with_fg("cc2/t1", fg1), term_with_fg("cc2/t2", fg2)],
+            },
+            &hc::Filter::default(),
+        );
+        app.sync_panes();
+        app
+    }
+
+    #[test]
+    fn osc_7578_rejects_expired_last_nav_passthrough() {
+        let mut app = remote_app("zsh", "zsh");
+        let past = Instant::now()
+            .checked_sub(NAV_PASSTHROUGH_WINDOW + Duration::from_millis(50))
+            .expect("past instant");
+        app.last_nav_passthrough = Some(("cc2/t1".into(), past));
+
+        assert!(!app.allow_osc_pane_nav("cc2/t1"));
+        app.vt_events(
+            "cc2/t1",
+            vec![vt::Event::PaneNav(vt::PaneNav::Focus(
+                vt::PaneNavDirection::Right,
+            ))],
+        );
+        assert_eq!(
+            app.view.focused_pane(&app.machines).as_deref(),
+            Some("cc2/pa")
+        );
+    }
+
+    #[test]
+    fn osc_7578_rejects_mismatched_passthrough_address() {
+        let mut app = remote_app("zsh", "zsh");
+        app.last_nav_passthrough = Some(("cc2/t1".into(), Instant::now()));
+        app.focus_pane("cc2/pb");
+
+        assert!(!app.allow_osc_pane_nav("cc2/t2"));
+        app.vt_events(
+            "cc2/t2",
+            vec![vt::Event::PaneNav(vt::PaneNav::Focus(
+                vt::PaneNavDirection::Left,
+            ))],
+        );
+        assert_eq!(
+            app.view.focused_pane(&app.machines).as_deref(),
+            Some("cc2/pb")
+        );
+    }
+
+    #[test]
+    fn osc_7578_rejects_when_popup_is_open() {
+        let mut app = remote_app("nvim", "nvim");
+        app.popup = Some(crate::popup::Popup::stub());
+
+        assert!(!app.allow_osc_pane_nav("cc2/t1"));
+        app.vt_events(
+            "cc2/t1",
+            vec![vt::Event::PaneNav(vt::PaneNav::Focus(
+                vt::PaneNavDirection::Right,
+            ))],
+        );
+        assert_eq!(
+            app.view.focused_pane(&app.machines).as_deref(),
+            Some("cc2/pa")
+        );
+
+        app.popup = None;
+        app.vt_events(
+            "cc2/t1",
+            vec![vt::Event::PaneNav(vt::PaneNav::Focus(
+                vt::PaneNavDirection::Right,
+            ))],
+        );
+        assert_eq!(
+            app.view.focused_pane(&app.machines).as_deref(),
+            Some("cc2/pb")
+        );
     }
 }

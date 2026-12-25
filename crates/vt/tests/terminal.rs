@@ -3,7 +3,9 @@ mod common;
 use std::fmt::Write;
 
 use common::{lines, screen, term};
-use vt::{CursorShape, Event, MouseFormat, MouseMode, Options, Point, Terminal};
+use vt::{
+    CursorShape, Event, MouseFormat, MouseMode, Options, PaneNav, PaneNavDirection, Point, Terminal,
+};
 
 const HERDR_FRAMES: &[u8] = include_bytes!("fixtures/herdr-frames.bin");
 
@@ -403,4 +405,116 @@ fn grapheme_clusters_stay_on_after_full_reset() {
         t.cell(Point::new(t.viewport_top() + 1, 1)),
         Some(("x".into(), 1))
     );
+}
+
+#[test]
+fn osc_7578_parses_bel_and_st_and_consumes_without_leaking() {
+    let mut t = term(30, 3);
+    t.feed(
+        concat!(
+            "hello",
+            "\x1b]7578;rodeo;focus;left\x07",
+            "\x1b]7578;rodeo;focus;down\x1b\\",
+            "\x1b]7578;rodeo;focus;up\x07",
+            "\x1b]7578;rodeo;focus;right\x1b\\",
+            "\x1b]7578;rodeo;resize;left\x07",
+            "\x1b]7578;rodeo;resize;right;0.0300\x1b\\",
+            "\x1b]7578;rodeo;resize;up;0.0001\x07",
+            "\x1b]7578;rodeo;resize;down;0.5\x1b\\",
+            "\x1b]7578;rodeo;unzoom\x07",
+            "\x1b]7578;rodeo;unzoom\x1b\\",
+            "world",
+        )
+        .as_bytes(),
+    );
+    assert_eq!(
+        t.take_events(),
+        [
+            Event::PaneNav(PaneNav::Focus(PaneNavDirection::Left)),
+            Event::PaneNav(PaneNav::Focus(PaneNavDirection::Down)),
+            Event::PaneNav(PaneNav::Focus(PaneNavDirection::Up)),
+            Event::PaneNav(PaneNav::Focus(PaneNavDirection::Right)),
+            Event::PaneNav(PaneNav::Resize {
+                direction: PaneNavDirection::Left,
+                amount_bps: None,
+            }),
+            Event::PaneNav(PaneNav::Resize {
+                direction: PaneNavDirection::Right,
+                amount_bps: Some(300),
+            }),
+            Event::PaneNav(PaneNav::Resize {
+                direction: PaneNavDirection::Up,
+                amount_bps: Some(1),
+            }),
+            Event::PaneNav(PaneNav::Resize {
+                direction: PaneNavDirection::Down,
+                amount_bps: Some(5000),
+            }),
+            Event::PaneNav(PaneNav::Unzoom),
+            Event::PaneNav(PaneNav::Unzoom),
+        ]
+    );
+    assert_eq!(screen(&t)[0], "helloworld");
+    assert_eq!(t.cursor().col, 10);
+    assert_eq!(t.take_replies(), b"");
+}
+
+#[test]
+fn osc_7578_byte_at_a_time_matches_whole_feed() {
+    let stream: &[u8] =
+        b"hi\x1b]7578;rodeo;focus;left\x07!\x1b]7578;rodeo;resize;up;0.05\x1b\\?\x1b]7578;rodeo;unzoom\x07";
+    let mut whole = term(20, 3);
+    whole.feed(stream);
+    let mut bytes = term(20, 3);
+    for byte in stream {
+        bytes.feed(std::slice::from_ref(byte));
+    }
+    assert_eq!(screen(&whole), screen(&bytes));
+    assert_eq!(whole.take_events(), bytes.take_events());
+}
+
+#[test]
+fn osc_7578_ignores_malformed_and_preserves_vt_parser_state() {
+    let mut t = term(30, 3);
+    let invalid = concat!(
+        "\x1b]7578;rodeo;resize;left;0\x07",
+        "\x1b]7578;rodeo;resize;left;-0.05\x07",
+        "\x1b]7578;rodeo;resize;left;0.5001\x07",
+        "\x1b]7578;rodeo;resize;left;1.0\x07",
+        "\x1b]7578;rodeo;resize;left;NaN\x07",
+        "\x1b]7578;rodeo;resize;left;inf\x07",
+        "\x1b]7578;rodeo;resize;left;0.00001\x07",
+        "\x1b]7578;rodeo;resize;left;\x07",
+        "\x1b]7578;rodeo;focus;diag\x07",
+        "\x1b]7578;rodeo;focus;left;\x07",
+        "\x1b]7578;rodeo;focus;left;extra\x07",
+        "\x1b]7578;rodeo;resize;left;0.05;extra\x07",
+        "\x1b]7578;rodeo;unzoom;\x07",
+        "\x1b]7578;rodeo;unknown\x07",
+        "\x1b]7578;other;focus;left\x07",
+        "\x1b]7578;rodeo;focus;down\x1b[1m",
+    );
+    t.feed(invalid.as_bytes());
+    assert_eq!(t.take_events(), Vec::<Event>::new());
+
+    // Confirm BEL-terminated OSC 7578 does not leak ESC before 'c' (would trigger RIS reset).
+    let mut ris_check = term(20, 3);
+    ris_check.feed(b"x\x1b]7578;rodeo;focus;right\x07c");
+    assert_eq!(screen(&ris_check)[0], "xc");
+    assert_eq!(
+        ris_check.take_events(),
+        [Event::PaneNav(PaneNav::Focus(PaneNavDirection::Right))]
+    );
+
+    // Confirm ST-terminated OSC 7578 does not leak ESC before '[31m'.
+    let mut csi_check = term(20, 3);
+    csi_check.feed(b"x\x1b]7578;rodeo;unzoom\x1b\\[31m");
+    assert_eq!(screen(&csi_check)[0], "x[31m");
+    assert_eq!(csi_check.take_events(), [Event::PaneNav(PaneNav::Unzoom)]);
+
+    // Confirm aborted OSC 7578 still lets the following CSI sequence execute cleanly.
+    let mut abort_check = term(20, 3);
+    abort_check.feed(b"ab\x1b]7578;rodeo;focus;down\x1b[1mC");
+    assert_eq!(screen(&abort_check)[0], "abC");
+    assert_eq!(abort_check.take_events(), Vec::<Event>::new());
 }

@@ -116,6 +116,22 @@ impl Popup {
     }
 }
 
+#[cfg(test)]
+impl Popup {
+    pub(crate) fn stub() -> Self {
+        Self {
+            title: String::new(),
+            width: None,
+            height: None,
+            pane: None,
+            geometry: None,
+            seq: 1,
+            exit: None,
+            after: None,
+        }
+    }
+}
+
 impl App {
     pub fn active_env(&self) -> (BTreeMap<String, String>, Option<String>) {
         let machine = self.active_machine();

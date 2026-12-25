@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use config::{Action, NavigateKey, PrefixKey, ResizeKey, TerminalKey};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -83,6 +85,8 @@ impl App {
             Some(TerminalKey::Run(action))
                 if is_pane_nav_action(action) && self.should_passthrough_pane_nav() =>
             {
+                self.last_nav_passthrough =
+                    self.focused_address().map(|addr| (addr, Instant::now()));
                 self.send_key(&key);
             }
             Some(TerminalKey::Run(action)) => self.run_action(action),
@@ -91,7 +95,7 @@ impl App {
         }
     }
 
-    fn should_passthrough_pane_nav(&self) -> bool {
+    pub(crate) fn should_passthrough_pane_nav(&self) -> bool {
         let apps = &self.config.keys.pane_nav_passthrough;
         if apps.is_empty() {
             return false;
