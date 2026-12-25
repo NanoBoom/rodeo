@@ -282,6 +282,10 @@ impl Overlay for Settings {
         Kind::Settings
     }
 
+    fn wants_ascii_input(&self) -> bool {
+        true
+    }
+
     fn render(&mut self, area: Rect, buf: &mut Buffer, ctx: &Ctx<'_>) -> Option<Drawn> {
         let p = ctx.palette;
         let outer = popup(area, 76, 22)?;

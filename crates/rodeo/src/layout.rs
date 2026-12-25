@@ -163,6 +163,41 @@ impl TabGeom {
             .collect();
         doc::neighbor(from, direction, &rects).map(str::to_owned)
     }
+
+    pub fn wrap_neighbor(&self, from: &str, direction: doc::Direction) -> Option<String> {
+        let cur = self.pane(from)?.rect;
+        let is_horiz = matches!(direction, doc::Direction::Left | doc::Direction::Right);
+        let want_max = matches!(direction, doc::Direction::Left | doc::Direction::Up);
+        let mut best: Option<(&str, bool, u16)> = None;
+        for pane in &self.panes {
+            if pane.id == from {
+                continue;
+            }
+            let r = pane.rect;
+            let ov = if is_horiz {
+                overlap(cur.y, cur.height, r.y, r.height)
+            } else {
+                overlap(cur.x, cur.width, r.x, r.width)
+            };
+            let coord = if is_horiz { r.x } else { r.y };
+            let better = match best {
+                None => true,
+                Some((_, best_ov, best_coord)) => {
+                    (ov && !best_ov)
+                        || (ov == best_ov
+                            && if want_max {
+                                coord > best_coord
+                            } else {
+                                coord < best_coord
+                            })
+                }
+            };
+            if better {
+                best = Some((pane.id.as_str(), ov, coord));
+            }
+        }
+        best.map(|(id, _, _)| id.to_owned())
+    }
 }
 
 pub fn to_doc(r: Rect) -> doc::Rect {
@@ -680,5 +715,86 @@ mod tests {
         assert!(touches(39, 3, rect, true));
         assert!(!touches(40, 3, rect, true));
         assert!(touches(40, 3, rect, false));
+    }
+
+    #[test]
+    fn wrap_neighbor_handles_single_two_and_three_panes() {
+        let area = Rect::new(0, 0, 90, 24);
+        let single = Tab::new("tb", "", Node::terminal("a", "t1"));
+        let g1 = super::tab(
+            &single,
+            area,
+            chrome(PaneBorders::Auto, true),
+            None,
+            CELL,
+            &|_| false,
+        );
+        assert_eq!(g1.wrap_neighbor("a", doc::Direction::Left), None);
+        assert_eq!(g1.wrap_neighbor("a", doc::Direction::Right), None);
+
+        let g2 = super::tab(
+            &two_side_by_side(),
+            area,
+            chrome(PaneBorders::Auto, true),
+            None,
+            CELL,
+            &|_| false,
+        );
+        assert_eq!(
+            g2.wrap_neighbor("a", doc::Direction::Left).as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            g2.wrap_neighbor("b", doc::Direction::Right).as_deref(),
+            Some("a")
+        );
+
+        let mut three = two_side_by_side();
+        three
+            .root
+            .children_mut()
+            .unwrap()
+            .push(Node::terminal("c", "t3"));
+        let g3 = super::tab(
+            &three,
+            area,
+            chrome(PaneBorders::Auto, true),
+            None,
+            CELL,
+            &|_| false,
+        );
+        assert_eq!(
+            g3.wrap_neighbor("a", doc::Direction::Left).as_deref(),
+            Some("c")
+        );
+        assert_eq!(
+            g3.wrap_neighbor("c", doc::Direction::Right).as_deref(),
+            Some("a")
+        );
+
+        let mut vertical = Tab::new("tb", "", Node::terminal("top", "t1"));
+        vertical.root.kind = doc::Kind::Column {
+            children: vec![
+                Node::terminal("top", "t1"),
+                Node::terminal("mid", "t2"),
+                Node::terminal("bot", "t3"),
+            ],
+        };
+        let gv = super::tab(
+            &vertical,
+            area,
+            chrome(PaneBorders::Auto, true),
+            None,
+            CELL,
+            &|_| false,
+        );
+        assert_eq!(
+            gv.wrap_neighbor("top", doc::Direction::Up).as_deref(),
+            Some("bot")
+        );
+        assert_eq!(
+            gv.wrap_neighbor("bot", doc::Direction::Down).as_deref(),
+            Some("top")
+        );
     }
 }

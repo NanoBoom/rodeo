@@ -29,6 +29,7 @@ use crate::view::View;
 pub use conn::{Conn, State as ConnState};
 pub use extras::{Files, Git, Listing, strip_controls};
 pub use notify::{Notices, Sent};
+pub use resume::Resume;
 pub use spawn::Spawn;
 
 pub type Apply = Box<dyn FnOnce(&mut App)>;
@@ -95,6 +96,7 @@ pub struct Notice {
     pub dot: NoticeDot,
     pub until: Instant,
     pub target: Option<String>,
+    pub position: Option<config::ToastPosition>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,9 +156,13 @@ pub struct App {
     written_where: HashMap<String, String>,
     first_space: bool,
     title: Option<String>,
+    title_override: Option<String>,
     cursor_shape: Option<vt::CursorShape>,
     mouse_captured: Option<bool>,
     resume: Option<resume::Resume>,
+    pub ctl: Option<crate::api::ctl::CtlHandle>,
+    pub rodeo_meta: HashMap<Option<String>, crate::api::schema::RodeoMetaDoc>,
+    pub(crate) last_nav_passthrough: Option<(String, Instant)>,
 }
 
 const FEEDBACK: Duration = Duration::from_secs(2);
@@ -218,9 +224,13 @@ impl App {
             written_where: HashMap::new(),
             first_space: false,
             title: None,
+            title_override: None,
             cursor_shape: None,
             mouse_captured: None,
             resume,
+            ctl: None,
+            rodeo_meta: HashMap::new(),
+            last_nav_passthrough: None,
             config,
         };
         for note in options.notes {
@@ -330,6 +340,7 @@ impl App {
             dot,
             until: Instant::now() + ttl,
             target,
+            position: None,
         });
     }
 
@@ -371,6 +382,10 @@ impl App {
     }
 
     pub fn reload_config(&mut self) {
+        let _ = self.reload_config_status();
+    }
+
+    pub fn reload_config_status(&mut self) -> config::ReloadStatus {
         let reload = self.config.reload(&self.config_path);
         let status = reload.status;
         let keys_kept = reload
@@ -402,6 +417,7 @@ impl App {
             self.toast_feedback(format!("reloaded config · {detail}"));
         }
         self.relayout();
+        status
     }
 
     pub fn banner(&self) -> Option<String> {
@@ -426,7 +442,36 @@ impl App {
             .extend_from_slice(format!("\x1b[{code} q").as_bytes());
     }
 
+    pub fn set_window_title_override(&mut self, title: Option<String>) -> (bool, &'static str) {
+        if let Some(raw) = title {
+            let Some(clean) = config::sanitize_title(&raw) else {
+                return (false, "invalid");
+            };
+            self.title_override = Some(clean);
+            self.update_title();
+            self.dirty = true;
+            return (true, "set");
+        }
+        let had = self.title_override.take().is_some();
+        if self.config.window_title().is_some() {
+            self.update_title();
+        } else if had {
+            self.out.extend_from_slice(b"\x1b]0;\x07");
+            self.title = None;
+        }
+        self.dirty = true;
+        (true, "cleared")
+    }
+
     pub fn update_title(&mut self) {
+        if let Some(override_title) = self.title_override.clone() {
+            if self.title.as_deref() != Some(override_title.as_str()) {
+                self.out
+                    .extend_from_slice(format!("\x1b]0;{override_title}\x07").as_bytes());
+                self.title = Some(override_title);
+            }
+            return;
+        }
         let Some(template) = self.config.window_title() else {
             return;
         };
@@ -479,6 +524,7 @@ impl App {
 
     pub fn shutdown(&mut self) {
         self.save_view();
+        self.ctl.take();
         for pane in self.panes.iter_mut() {
             pane.detach();
         }

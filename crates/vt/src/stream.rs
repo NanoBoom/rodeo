@@ -13,10 +13,29 @@ const MAX_HELD: usize = 4 * 1024 * 1024;
 const MAX_TEXT: usize = 64 * 1024;
 const MAX_PENDING: usize = 16;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneNavDirection {
+    Left,
+    Down,
+    Up,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneNav {
+    Focus(PaneNavDirection),
+    Resize {
+        direction: PaneNavDirection,
+        amount_bps: Option<u16>,
+    },
+    Unzoom,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Found {
     Notify { title: String, body: String },
     Reply(Vec<u8>),
+    PaneNav(PaneNav),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -198,25 +217,48 @@ impl Scanner {
         let mut held = std::mem::take(&mut self.held);
         held.extend_from_slice(&ops.bytes[ops.from..end]);
         ops.from = end;
-        let found = if osc { self.inspect(&held) } else { None };
-        ops.out.push(Op::Held(held));
+        let (found, consume) = if osc {
+            self.inspect(&held)
+        } else {
+            (None, false)
+        };
+        if consume {
+            // The opening ESC was already passed to libghostty_vt in idle();
+            // emit CAN to cancel it back to Ground (keeping a trailing ESC
+            // when the OSC was aborted by another escape sequence).
+            if held.ends_with(&[ESC]) {
+                ops.out.push(Op::Held(vec![CAN, ESC]));
+            } else {
+                ops.out.push(Op::Held(vec![CAN]));
+            }
+        } else {
+            ops.out.push(Op::Held(held));
+        }
         if let Some(found) = found {
             ops.out.push(Op::Found(found));
         }
     }
 
-    fn inspect(&mut self, held: &[u8]) -> Option<Found> {
-        let body = held.strip_prefix(b"]")?;
+    fn inspect(&mut self, held: &[u8]) -> (Option<Found>, bool) {
+        let Some(body) = held.strip_prefix(b"]") else {
+            return (None, false);
+        };
         let (payload, terminator) = match body {
             [rest @ .., BEL] => (rest, BEL),
             [rest @ .., ESC, b'\\'] => (rest, b'\\'),
             _ => (body.strip_suffix(&[ESC]).unwrap_or(body), ESC),
         };
-        let code = payload.split(|&b| b == b';').next()?;
+        let code = payload.split(|&b| b == b';').next().unwrap_or_default();
         match code {
-            b"99" => self.kitty(payload.get(3..).unwrap_or_default(), terminator),
-            b"9" | b"777" if payload.len() <= MAX_TEXT => self.desktop(payload, terminator),
-            _ => None,
+            b"7578" => (parse_pane_nav(payload, terminator), true),
+            b"99" => (
+                self.kitty(payload.get(3..).unwrap_or_default(), terminator),
+                false,
+            ),
+            b"9" | b"777" if payload.len() <= MAX_TEXT => {
+                (self.desktop(payload, terminator), false)
+            }
+            _ => (None, false),
         }
     }
 
@@ -293,6 +335,99 @@ impl Scanner {
     }
 }
 
+fn parse_pane_nav(payload: &[u8], terminator: u8) -> Option<Found> {
+    if !matches!(terminator, BEL | b'\\') || payload.len() > MAX_TEXT {
+        return None;
+    }
+    let text = std::str::from_utf8(payload).ok()?;
+    let mut parts = text.split(';');
+    if parts.next()? != "7578" || parts.next()? != "rodeo" {
+        return None;
+    }
+    let nav = match parts.next()? {
+        "focus" => {
+            let direction = parse_direction(parts.next()?)?;
+            if parts.next().is_some() {
+                return None;
+            }
+            PaneNav::Focus(direction)
+        }
+        "resize" => {
+            let direction = parse_direction(parts.next()?)?;
+            let amount_bps = match parts.next() {
+                None => None,
+                Some(raw) => Some(parse_amount_bps(raw)?),
+            };
+            if parts.next().is_some() {
+                return None;
+            }
+            PaneNav::Resize {
+                direction,
+                amount_bps,
+            }
+        }
+        "unzoom" => {
+            if parts.next().is_some() {
+                return None;
+            }
+            PaneNav::Unzoom
+        }
+        _ => return None,
+    };
+    Some(Found::PaneNav(nav))
+}
+
+fn parse_direction(raw: &str) -> Option<PaneNavDirection> {
+    match raw {
+        "left" => Some(PaneNavDirection::Left),
+        "down" => Some(PaneNavDirection::Down),
+        "up" => Some(PaneNavDirection::Up),
+        "right" => Some(PaneNavDirection::Right),
+        _ => None,
+    }
+}
+
+fn parse_amount_bps(raw: &str) -> Option<u16> {
+    let amount: f64 = raw.parse().ok()?;
+    if !amount.is_finite() || amount <= 0.0 || amount > 0.5 {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let bps = (amount * 10_000.0).round() as u16;
+    (1..=5000).contains(&bps).then_some(bps)
+}
+
 fn skip(bytes: &[u8], stop: impl Fn(u8) -> bool) -> Option<usize> {
     bytes.iter().position(|&b| stop(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osc_7578_held_ops_never_contain_payload() {
+        let mut scanner = Scanner::new().expect("scanner");
+        let ops = scanner.scan(
+            b"a\x1b]7578;rodeo;focus;left\x07\x1b]7578;bad\x1b\\\x1b]7578;rodeo;unzoom\x1b[1m",
+        );
+        for op in &ops {
+            if let Op::Held(bytes) = op {
+                assert!(
+                    !bytes.windows(4).any(|w| w == b"7578"),
+                    "OSC 7578 leaked in Op::Held: {bytes:?}"
+                );
+            }
+        }
+        assert!(ops.contains(&Op::Held(vec![CAN])));
+        assert!(ops.contains(&Op::Held(vec![CAN, ESC])));
+        assert!(ops.contains(&Op::Found(Found::PaneNav(PaneNav::Focus(
+            PaneNavDirection::Left
+        )))));
+        assert!(
+            !ops.iter()
+                .any(|op| matches!(op, Op::Found(Found::PaneNav(PaneNav::Unzoom)))),
+            "aborted OSC 7578 must not emit PaneNav"
+        );
+    }
 }

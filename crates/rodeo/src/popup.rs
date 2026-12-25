@@ -116,6 +116,22 @@ impl Popup {
     }
 }
 
+#[cfg(test)]
+impl Popup {
+    pub(crate) fn stub() -> Self {
+        Self {
+            title: String::new(),
+            width: None,
+            height: None,
+            pane: None,
+            geometry: None,
+            seq: 1,
+            exit: None,
+            after: None,
+        }
+    }
+}
+
 impl App {
     pub fn active_env(&self) -> (BTreeMap<String, String>, Option<String>) {
         let machine = self.active_machine();
@@ -142,6 +158,25 @@ impl App {
         let cwd = pane.as_deref().and_then(|p| self.live_cwd(p));
         if let Some(cwd) = &cwd {
             env.insert("HERDR_ACTIVE_PANE_CWD".to_owned(), cwd.clone());
+        }
+        if machine.is_none() {
+            if let Ok(exe) = std::env::current_exe() {
+                env.insert("HERDR_BIN_PATH".to_owned(), exe.display().to_string());
+            }
+            if let Some(ctl) = &self.ctl {
+                env.insert(
+                    config::CTL_SOCKET_ENV.to_owned(),
+                    ctl.socket().display().to_string(),
+                );
+            }
+            if let Some(session) = self
+                .env
+                .get("HC_SESSION")
+                .filter(|v| !v.is_empty())
+                .and_then(|v| v.to_str())
+            {
+                env.insert("HC_SESSION".to_owned(), session.to_owned());
+            }
         }
         (env, cwd)
     }

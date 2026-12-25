@@ -192,6 +192,16 @@ impl App {
         } else {
             self.space_name(&key, &self.home())
         };
+        let now_ms = crate::api::metadata::now_ms();
+        let tokens = self
+            .rodeo_meta
+            .get(&space.machine.map(str::to_owned))
+            .map(|doc| {
+                crate::api::metadata::effective_workspace_tokens(doc, &space.space.id, now_ms)
+                    .into_iter()
+                    .collect()
+            })
+            .unwrap_or_default();
         SpaceRow {
             name,
             machine: space.machine.map(str::to_owned),
@@ -207,6 +217,7 @@ impl App {
             behind: git.map_or(0, |g| g.behind),
             tabs: space.space.tabs.len(),
             worktree,
+            tokens,
             stale,
             key,
         }
@@ -246,7 +257,13 @@ impl App {
                 changed_ms: terminal.status_ms.unwrap_or(0),
                 focused: !space.stale && focused.as_deref() == Some(pane.key().as_str()),
                 stale: space.stale,
-                labels: terminal.labels.clone(),
+                labels: crate::api::metadata::effective_tokens(
+                    terminal,
+                    crate::api::metadata::now_ms(),
+                )
+                .0
+                .into_iter()
+                .collect(),
                 address,
             });
         }

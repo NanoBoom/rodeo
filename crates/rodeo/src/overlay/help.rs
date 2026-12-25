@@ -184,6 +184,10 @@ impl Overlay for Help {
         Kind::Help
     }
 
+    fn wants_ascii_input(&self) -> bool {
+        !self.searching
+    }
+
     fn render(&mut self, area: Rect, buf: &mut Buffer, ctx: &Ctx<'_>) -> Option<Drawn> {
         let p = ctx.palette;
         let outer = popup(area, 76, 22)?;

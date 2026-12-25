@@ -81,7 +81,27 @@ impl App {
         }
         self.subscribe(client);
         self.poll_machines();
+        self.load_rodeo_meta(None);
         self.pump_all();
+    }
+
+    pub(super) fn load_rodeo_meta(&mut self, machine: Option<String>) {
+        let Some(client) = self.client() else {
+            return;
+        };
+        self.spawn(async move {
+            let result = client
+                .doc_get(crate::api::schema::RODEO_META_DOC, machine.as_deref())
+                .await;
+            move |app: &mut App| {
+                if let Ok(doc) = result
+                    && let Ok(parsed) =
+                        serde_json::from_value::<crate::api::schema::RodeoMetaDoc>(doc.value)
+                {
+                    app.rodeo_meta.insert(machine, parsed);
+                }
+            }
+        });
     }
 
     fn subscribe(&self, client: hc::Client) {
@@ -165,11 +185,18 @@ impl App {
                 {
                     m.slot.doc_event(version);
                     self.pump(machine.as_deref());
+                } else if name == crate::api::schema::RODEO_META_DOC {
+                    self.load_rodeo_meta(machine);
                 }
             }
             Update::Reset => {
+                let keys: Vec<Option<String>> =
+                    self.machines.iter().map(|m| m.name.clone()).collect();
                 for machine in self.machines.iter_mut() {
                     machine.slot.refresh();
+                }
+                for key in keys {
+                    self.load_rodeo_meta(key);
                 }
                 self.pump_all();
                 self.sync_panes();
@@ -254,6 +281,7 @@ impl App {
                 let changed = self.machines.update(views);
                 for machine in changed {
                     self.pump(machine.as_deref());
+                    self.load_rodeo_meta(machine);
                 }
                 self.after_docs();
             }

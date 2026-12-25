@@ -54,6 +54,7 @@ pub struct SpaceRow {
     pub behind: u32,
     pub tabs: usize,
     pub worktree: Option<Worktree>,
+    pub tokens: BTreeMap<String, String>,
     pub stale: bool,
 }
 

@@ -499,6 +499,7 @@ fn the_manager_lists_every_machine_with_its_state() {
         let text = overlay_text(&mut h);
         eprintln!("{text}");
         for (action, key) in [
+            ("new workspace", "n"),
             ("reconnect", "c"),
             ("log in again", "l"),
             ("update hc there", "u"),
@@ -785,6 +786,93 @@ fn a_failed_add_keeps_hcs_words_on_screen() {
         );
         let text = overlay_text(&mut h);
         assert!(text.contains("exited with code 6"), "{text}");
+    });
+}
+
+#[test]
+fn new_workspace_from_the_manager_opens_on_that_remote_machine() {
+    run(|| async {
+        let mut h = Harness::sized(120, 40, "[ui]\nprompt_new_workspace_name = true\n").await;
+        h.ready().await;
+        let _second = add_box(&h);
+        let _temp = add_core(&h, "sandbox", "m3", true);
+        until_online(&mut h, &["box", "sandbox"]).await;
+        h.app_mut()
+            .view
+            .sidebar
+            .collapsed_machines
+            .insert(Some("box".into()));
+
+        open_manager(&mut h).await;
+        // Local row ignores `n`.
+        assert_eq!(picked(&mut h), None);
+        h.press(KeyCode::Char('n'), KeyModifiers::NONE).await;
+        assert_eq!(kind(&h), Some(Kind::Machines));
+        assert_eq!(manager_error(&mut h), None);
+        assert_eq!(spaces_on(&h, None).len(), 1);
+
+        // Temporary remote machine omits "new workspace" and rejects `n`.
+        pick(&mut h, "sandbox").await;
+        h.press(KeyCode::Enter, KeyModifiers::NONE).await;
+        assert!(!overlay_text(&mut h).contains("new workspace"));
+        h.press(KeyCode::Esc, KeyModifiers::NONE).await;
+        h.press(KeyCode::Char('n'), KeyModifiers::NONE).await;
+        assert_eq!(kind(&h), Some(Kind::Machines));
+        assert_eq!(
+            manager_error(&mut h).as_deref(),
+            Some("sandbox is temporary")
+        );
+
+        // Online remote machine creates workspace via Enter -> Enter without naming dialog.
+        h.press(KeyCode::Char('k'), KeyModifiers::NONE).await;
+        assert_eq!(picked(&mut h).as_deref(), Some("box"));
+        h.press(KeyCode::Enter, KeyModifiers::NONE).await;
+        assert!(overlay_text(&mut h).contains("new workspace"));
+        h.press(KeyCode::Enter, KeyModifiers::NONE).await;
+        assert_eq!(kind(&h), None);
+        assert!(
+            !h.app()
+                .view
+                .sidebar
+                .collapsed_machines
+                .contains(&Some("box".into()))
+        );
+        h.until("a first workspace on box", |h| {
+            spaces_on(h, Some("box")).len() == 1
+        })
+        .await;
+        let first = spaces_on(&h, Some("box"))[0].0.clone();
+        assert_eq!(spaces_on(&h, None).len(), 1);
+        h.until("focus on the new box workspace", |h| {
+            h.app().view.space.as_deref() == Some(first.as_str())
+        })
+        .await;
+
+        // Reopen and press `n` directly in list view.
+        open_manager(&mut h).await;
+        pick(&mut h, "box").await;
+        h.press(KeyCode::Char('n'), KeyModifiers::NONE).await;
+        assert_eq!(kind(&h), None);
+        h.until("a second workspace on box", |h| {
+            spaces_on(h, Some("box")).len() == 2
+        })
+        .await;
+        let second = spaces_on(&h, Some("box"))[1].0.clone();
+        assert_eq!(spaces_on(&h, None).len(), 1);
+        h.until("focus on the second box workspace", |h| {
+            h.app().view.space.as_deref() == Some(second.as_str())
+        })
+        .await;
+
+        // Defense-in-depth: machine_op rejects a machine that is not connected/ready.
+        h.app_mut()
+            .machine_op(rodeo::overlay::MachineOp::NewWorkspace {
+                machine: "missing".into(),
+            });
+        assert_eq!(
+            h.app().error.as_ref().map(|(msg, _)| msg.as_str()),
+            Some("missing is not ready")
+        );
     });
 }
 

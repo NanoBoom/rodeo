@@ -1,4 +1,12 @@
-use serde::{Deserialize, Deserializer, de};
+use serde::{Deserialize, Deserializer, Serialize, de};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneNavEdge {
+    #[default]
+    Stop,
+    Wrap,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
@@ -45,6 +53,9 @@ macro_rules! keys_config {
             pub zoom: Option<Binding>,
             pub indexed: Option<IndexedKeys>,
             pub command: Vec<CommandConfig>,
+            pub pane_nav_passthrough: Vec<String>,
+            pub pane_nav_unzoom: bool,
+            pub pane_nav_at_edge: PaneNavEdge,
         }
 
         impl KeysConfig {

@@ -54,17 +54,24 @@ pub fn clean(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
 }
 
-pub fn show(title: &str, body: &str) {
+pub fn show_sync(title: &str, body: &str) -> bool {
     let commands = commands(&clean(title), &clean(body));
+    for argv in commands {
+        if run(&argv) {
+            return true;
+        }
+    }
+    tracing::debug!("no system notification service answered");
+    false
+}
+
+pub fn show(title: &str, body: &str) {
+    let title = title.to_owned();
+    let body = body.to_owned();
     let spawned = std::thread::Builder::new()
         .name("rodeo-notify".into())
         .spawn(move || {
-            for argv in commands {
-                if run(&argv) {
-                    return;
-                }
-            }
-            tracing::debug!("no system notification service answered");
+            let _ = show_sync(&title, &body);
         });
     if let Err(error) = spawned {
         tracing::warn!(%error, "cannot start the notification thread");

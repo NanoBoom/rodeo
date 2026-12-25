@@ -9,13 +9,10 @@ use unicode_width::UnicodeWidthStr;
 use super::frame::{button, contrast, panel, popup, row, text};
 use super::{Ctx, Drawn, Kind, Outcome, Overlay, Request, TextField};
 use crate::view::Mode;
-
-const ADJECTIVES: [&str; 8] = [
-    "brave", "calm", "clear", "green", "lucky", "quiet", "rapid", "silver",
-];
-const NOUNS: [&str; 8] = [
-    "river", "cloud", "field", "forest", "harbor", "meadow", "stone", "valley",
-];
+pub use crate::worktree::{
+    Checkout, Entry, Repo, checkout_path, entries, folder_name, generated_branch, inside,
+    is_force_needed, parse_porcelain, shown_in, slug, worktree_root,
+};
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
@@ -42,198 +39,6 @@ pub enum WorktreeOp {
         main: String,
         force: bool,
     },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Checkout {
-    pub path: String,
-    pub branch: Option<String>,
-    pub bare: bool,
-    pub detached: bool,
-    pub prunable: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Entry {
-    pub path: String,
-    pub branch: Option<String>,
-    pub label: String,
-    pub status: &'static str,
-    pub shown_in: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Repo {
-    pub home: String,
-    pub top: String,
-    pub main: String,
-    pub checkouts: Vec<Checkout>,
-}
-
-impl Repo {
-    pub fn name(&self) -> &str {
-        folder_name(&self.main)
-    }
-
-    pub fn linked(&self) -> bool {
-        self.top != self.main
-    }
-}
-
-pub fn folder_name(path: &str) -> &str {
-    let trimmed = path.trim_end_matches('/');
-    trimmed.rsplit('/').next().unwrap_or(trimmed)
-}
-
-pub fn generated_branch(seed: u64) -> String {
-    let adjective = ADJECTIVES[usize::try_from(seed % 8).unwrap_or(0)];
-    let noun = NOUNS[usize::try_from((seed / 8) % 8).unwrap_or(0)];
-    format!("worktree/{adjective}-{noun}-{:04x}", seed & 0xffff)
-}
-
-pub fn slug(branch: &str) -> String {
-    let mut out = String::new();
-    let mut dash = false;
-    for ch in branch.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
-            out.push(ch);
-            dash = false;
-        } else if !dash {
-            out.push('-');
-            dash = true;
-        }
-    }
-    let trimmed = out.trim_matches('-');
-    if trimmed.is_empty() {
-        "worktree".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
-pub fn worktree_root(directory: &str, home: &str) -> String {
-    let home = home.trim_end_matches('/');
-    let directory = directory.trim();
-    let root = if directory.is_empty() || directory == "~" {
-        home.to_owned()
-    } else if let Some(rest) = directory.strip_prefix("~/") {
-        format!("{home}/{rest}")
-    } else if directory.starts_with('/') {
-        directory.to_owned()
-    } else {
-        format!("{home}/{directory}")
-    };
-    let root = root.trim_end_matches('/');
-    if root.is_empty() {
-        "/".to_owned()
-    } else {
-        root.to_owned()
-    }
-}
-
-pub fn checkout_path(root: &str, repo: &str, branch: &str) -> String {
-    format!("{}/{repo}/{}", root.trim_end_matches('/'), slug(branch))
-}
-
-pub fn parse_porcelain(out: &str) -> Vec<Checkout> {
-    let mut list = Vec::new();
-    for block in out.split("\n\n") {
-        let mut current: Option<Checkout> = None;
-        for line in block.lines() {
-            if let Some(path) = line.strip_prefix("worktree ") {
-                current = Some(Checkout {
-                    path: path.to_owned(),
-                    branch: None,
-                    bare: false,
-                    detached: false,
-                    prunable: false,
-                });
-                continue;
-            }
-            let Some(checkout) = current.as_mut() else {
-                continue;
-            };
-            if let Some(branch) = line.strip_prefix("branch ") {
-                checkout.branch = Some(
-                    branch
-                        .strip_prefix("refs/heads/")
-                        .unwrap_or(branch)
-                        .to_owned(),
-                );
-            } else if line == "bare" {
-                checkout.bare = true;
-            } else if line == "detached" {
-                checkout.detached = true;
-            } else if line.starts_with("prunable") {
-                checkout.prunable = true;
-            }
-        }
-        list.extend(current);
-    }
-    list
-}
-
-pub fn inside(path: &str, dir: &str) -> bool {
-    let dir = dir.trim_end_matches('/');
-    path == dir
-        || path
-            .strip_prefix(dir)
-            .is_some_and(|rest| rest.starts_with('/'))
-}
-
-pub fn shown_in<'a>(
-    checkout: &str,
-    all: &[Checkout],
-    places: &'a [(String, String)],
-) -> Option<&'a str> {
-    places
-        .iter()
-        .find(|(_, at)| {
-            inside(at, checkout)
-                && !all.iter().any(|other| {
-                    other.path != checkout
-                        && other.path.len() > checkout.len()
-                        && inside(at, &other.path)
-                })
-        })
-        .map(|(key, _)| key.as_str())
-}
-
-pub fn entries(repo: &Repo, places: &[(String, String)]) -> Vec<Entry> {
-    repo.checkouts
-        .iter()
-        .filter(|c| !c.bare && !c.prunable)
-        .map(|c| {
-            let shown = shown_in(&c.path, &repo.checkouts, places).map(str::to_owned);
-            let status = if shown.is_some() {
-                "open"
-            } else if c.branch.is_some() {
-                ""
-            } else if c.detached && c.path != repo.main {
-                "detached"
-            } else {
-                "root"
-            };
-            Entry {
-                label: c
-                    .branch
-                    .clone()
-                    .unwrap_or_else(|| folder_name(&c.path).to_owned()),
-                path: c.path.clone(),
-                branch: c.branch.clone(),
-                status,
-                shown_in: shown,
-            }
-        })
-        .collect()
-}
-
-pub fn is_force_needed(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    (lower.contains("contains modified or untracked files") && lower.contains("use --force"))
-        || lower.contains("working trees containing submodules cannot be moved or removed")
-        || lower.contains("is not a working tree")
-        || lower.contains("is not a worktree")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -930,6 +735,10 @@ fn right(buf: &mut Buffer, rect: Rect, label: &str, style: Style) {
 impl Overlay for Worktree {
     fn kind(&self) -> Kind {
         self.action.kind()
+    }
+
+    fn wants_ascii_input(&self) -> bool {
+        matches!(self.kind(), Kind::RemoveWorktree)
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, ctx: &Ctx<'_>) -> Option<Drawn> {

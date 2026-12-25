@@ -213,12 +213,13 @@ impl Node {
         }
     }
 
-    pub(crate) fn split(
+    pub(crate) fn split_with_ratio(
         &mut self,
         target: &str,
         axis: Axis,
         new: Node,
         container: String,
+        ratio: f32,
     ) -> Split {
         let Some(path) = self.path_to(target) else {
             return Split::Missing;
@@ -233,12 +234,12 @@ impl Node {
             };
             if !matches!(children[i].size, Some(Size::Px { .. })) {
                 children[i].size = Some(Size::Weight {
-                    weight: share / 2.0,
+                    weight: share * ratio,
                 });
             }
             let mut new = new;
             new.size = Some(Size::Weight {
-                weight: share / 2.0,
+                weight: share * (1.0 - ratio),
             });
             children.insert(i + 1, new);
             return Split::Inserted;
@@ -246,6 +247,15 @@ impl Node {
         let slot = self.at_mut(&path);
         let mut old = std::mem::replace(slot, Node::container(String::new(), axis, Vec::new()));
         let size = old.size.take();
+        let mut new = new;
+        if (ratio - 0.5).abs() > f32::EPSILON {
+            old.size = Some(Size::Weight { weight: ratio });
+            new.size = Some(Size::Weight {
+                weight: 1.0 - ratio,
+            });
+        } else {
+            new.size = None;
+        }
         let mut wrapper = Node::container(container.clone(), axis, vec![old, new]);
         wrapper.size = size;
         *slot = wrapper;

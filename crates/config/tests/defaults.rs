@@ -222,6 +222,9 @@ fn key_defaults() {
     assert_eq!(keys.remote_image_paste(), "ctrl+v");
     assert_eq!(keys.indexed(), config::IndexedKeys::default());
     assert!(keys.command.is_empty(), "{:?}", keys.command);
+    assert!(keys.pane_nav_passthrough.is_empty());
+    assert!(!keys.pane_nav_unzoom);
+    assert_eq!(keys.pane_nav_at_edge, config::PaneNavEdge::Stop);
     assert!(binding_fields().all(|field| keys.binding(field).is_none()));
 }
 
@@ -273,4 +276,19 @@ fn default_text_lists_every_key_default() {
     }
     assert_eq!(table["prefix"].as_str(), Some("ctrl+b"));
     assert_eq!(table["remote_image_paste"].as_str(), Some("ctrl+v"));
+}
+
+#[test]
+fn pane_nav_options_parse_cleanly() {
+    let loaded = Config::parse(
+        "[keys]\npane_nav_passthrough = [\"nvim\", \"vim\"]\npane_nav_unzoom = true\npane_nav_at_edge = \"wrap\"\n",
+        Path::new("/nonexistent"),
+    );
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    assert_eq!(loaded.config.keys.pane_nav_passthrough, vec!["nvim", "vim"]);
+    assert!(loaded.config.keys.pane_nav_unzoom);
+    assert_eq!(
+        loaded.config.keys.pane_nav_at_edge,
+        config::PaneNavEdge::Wrap
+    );
 }

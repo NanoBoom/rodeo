@@ -64,6 +64,21 @@ impl App {
             return;
         };
         match op {
+            MachineOp::NewWorkspace { machine } => {
+                let ready = self
+                    .machines
+                    .get(Some(machine.as_str()))
+                    .is_some_and(|m| m.is_connected() && m.slot.is_ready());
+                if !ready {
+                    self.show_error(format!("{machine} is not ready"));
+                    return;
+                }
+                self.view
+                    .sidebar
+                    .collapsed_machines
+                    .remove(&Some(machine.clone()));
+                self.new_workspace_on(Some(machine), String::new());
+            }
             MachineOp::Rename { machine, name } => self.spawn(async move {
                 let result = client
                     .machine_rename(&machine, &name)

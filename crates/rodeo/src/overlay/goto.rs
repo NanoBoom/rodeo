@@ -519,6 +519,10 @@ impl Overlay for Goto {
         false
     }
 
+    fn wants_ascii_input(&self) -> bool {
+        !self.searching
+    }
+
     fn render(&mut self, area: Rect, buf: &mut Buffer, ctx: &Ctx<'_>) -> Option<Drawn> {
         let p = ctx.palette;
         let w = area.width.saturating_sub(4).min(116);
