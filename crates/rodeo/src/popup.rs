@@ -409,7 +409,7 @@ impl App {
             ..AttachOptions::new(address, size.0, size.1)
         };
         let tx = self.tx.clone();
-        tokio::task::spawn_local(async move {
+        let handle = tokio::task::spawn_local(async move {
             let send = |apply: Box<dyn FnOnce(&mut App)>| {
                 tx.send(Msg::Apply {
                     generation: None,
@@ -443,6 +443,13 @@ impl App {
                 }
             }
         });
+        if let Some(pane) = self.popup_pane(seq) {
+            if let Some(old) = pane.task.replace(handle.abort_handle()) {
+                old.abort();
+            }
+        } else {
+            handle.abort();
+        }
     }
 
     fn popup_pane(&mut self, seq: u64) -> Option<&mut Pane> {
@@ -481,12 +488,16 @@ impl App {
             }
             Some(Output::Resize { .. }) => {}
             Some(Output::Closed(ending)) => {
+                pane.task = None;
                 if let Some(popup) = self.popup.as_mut() {
                     popup.exit = ending.exit_code;
                 }
                 self.close_popup(seq);
             }
-            None => self.close_popup(seq),
+            None => {
+                pane.task = None;
+                self.close_popup(seq);
+            }
         }
     }
 

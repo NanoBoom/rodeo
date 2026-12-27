@@ -27,6 +27,7 @@ pub struct Pane {
     queued: Vec<u8>,
     pub term: Terminal,
     pub writer: Option<hc::AttachWriter>,
+    pub task: Option<tokio::task::AbortHandle>,
     pub link: Link,
     pub attach: u64,
     pub size: (u16, u16),
@@ -45,6 +46,7 @@ impl Pane {
             queued: Vec::new(),
             term: Terminal::new(size.0.max(1), size.1.max(1), options)?,
             writer: None,
+            task: None,
             link: Link::Idle,
             attach: 0,
             size,
@@ -161,11 +163,20 @@ impl Pane {
     }
 
     pub fn detach(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
         if let Some(writer) = self.writer.take() {
             let _ = writer.close();
         }
         self.led = None;
         self.focus_sent = None;
+    }
+}
+
+impl Drop for Pane {
+    fn drop(&mut self) {
+        self.detach();
     }
 }
 

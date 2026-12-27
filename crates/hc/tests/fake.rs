@@ -416,6 +416,79 @@ async fn a_lost_connection_fails_calls_and_ends_streams() {
     assert!(after.expect_err("closed").is_closed());
 }
 
+#[tokio::test]
+async fn closing_ends_the_reader_immediately_without_a_close_reply() {
+    let (client, mut fake) = connect(&[]).await;
+    let attach = attached(&client, &mut fake, 6, false).await;
+    let (mut reader, writer) = attach.split();
+    writer.close().expect("close");
+    let close = fake.frame().await;
+    assert_eq!(
+        (close.channel, close.kind, close.payload.len()),
+        (6, CLOSE, 0)
+    );
+    assert_eq!(
+        tokio::time::timeout(WITHIN, reader.next())
+            .await
+            .expect("reader ends immediately without a core CLOSE reply"),
+        Some(Output::Closed(hc::Ending::default()))
+    );
+    assert_eq!(
+        tokio::time::timeout(WITHIN, reader.next())
+            .await
+            .expect("reader finishes"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn data_on_a_closed_channel_is_dropped_and_resends_close() {
+    let (client, mut fake) = connect(&[]).await;
+    let attach = attached(&client, &mut fake, 7, false).await;
+    let (mut reader, writer) = attach.split();
+    writer.close().expect("close");
+    let close = fake.frame().await;
+    assert_eq!(
+        (close.channel, close.kind, close.payload.len()),
+        (7, CLOSE, 0)
+    );
+    assert_eq!(
+        reader.next().await,
+        Some(Output::Closed(hc::Ending::default()))
+    );
+    assert_eq!(reader.next().await, None);
+    drop((reader, writer));
+
+    fake.send(7, DATA, b"during-cooldown").await;
+    tokio::time::sleep(Duration::from_millis(270)).await;
+
+    fake.send(7, DATA, b"resurrected").await;
+    let resend = fake.frame().await;
+    assert_eq!(
+        (resend.channel, resend.kind, resend.payload.len()),
+        (7, CLOSE, 0)
+    );
+
+    fake.send(7, DATA, b"throttled").await;
+    fake.send(7, CLOSE, b"").await;
+
+    let (got, ()) = tokio::join!(client.call::<Value>("server.status", json!({})), async {
+        let next = fake.frame().await;
+        assert_eq!(
+            (next.channel, next.kind),
+            (0, DATA),
+            "no extra CLOSE after core reply: {next:?}"
+        );
+        let request: Value = serde_json::from_slice(&next.payload).unwrap();
+        fake.reply(&request, json!(true)).await;
+    });
+    assert_eq!(got.expect("status"), json!(true));
+
+    let mut fresh = attached(&client, &mut fake, 7, false).await;
+    fake.send(7, DATA, b"fresh").await;
+    assert_eq!(fresh.next().await, Some(Output::Bytes("fresh".into())));
+}
+
 fn dead() -> Fake {
     let (_near, far) = tokio::io::duplex(64);
     let (read, write) = tokio::io::split(far);

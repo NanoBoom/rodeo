@@ -166,17 +166,17 @@ impl App {
         let Some(pane) = self.panes.get_mut(address) else {
             return;
         };
+        pane.detach();
         if let Ok(term) = vt::Terminal::new(pane.size.0, pane.size.1, options) {
             pane.term = term;
             let _ = pane
                 .term
                 .resize(pane.size.0, pane.size.1, self.host.cell_px);
         }
-        pane.attach += 1;
+        self.attach_seq += 1;
+        let attach = self.attach_seq;
+        pane.attach = attach;
         pane.link = Link::Attaching;
-        pane.led = None;
-        pane.focus_sent = None;
-        let attach = pane.attach;
         let request = AttachOptions {
             history: HISTORY,
             resumed: !pane.shown,
@@ -188,7 +188,7 @@ impl App {
         let tx = self.tx.clone();
         let generation = Some(self.conn.generation);
         let address = address.to_owned();
-        tokio::task::spawn_local(async move {
+        let handle = tokio::task::spawn_local(async move {
             let apply = |apply: Box<dyn FnOnce(&mut App)>| Msg::Apply { generation, apply };
             match client.attach(&request).await {
                 Ok(attached) => {
@@ -220,6 +220,7 @@ impl App {
                 }
             }
         });
+        pane.task = Some(handle.abort_handle());
     }
 
     fn attached(
@@ -251,6 +252,7 @@ impl App {
             }
             Err(error) => {
                 tracing::debug!(%address, %error, "attach failed");
+                pane.task = None;
                 pane.end(if error.is_not_found() || error.is_finished() {
                     Link::Ended(error.kind().unwrap_or("finished").to_owned())
                 } else if error.is_unavailable() {
@@ -288,6 +290,7 @@ impl App {
             }
             Some(Output::Resize { .. }) => {}
             Some(Output::Closed(ending)) => {
+                pane.task = None;
                 pane.writer = None;
                 pane.led = None;
                 pane.focus_sent = None;
@@ -304,6 +307,7 @@ impl App {
                 }
             }
             None => {
+                pane.task = None;
                 pane.writer = None;
                 pane.link = Link::Idle;
             }
@@ -702,5 +706,122 @@ mod tests {
             app.view.focused_pane(&app.machines).as_deref(),
             Some("cc2/pb")
         );
+    }
+
+    async fn dummy_client() -> (hc::Client, tokio::io::DuplexStream) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (near, far) = tokio::io::duplex(1 << 16);
+        let (read, mut write) = tokio::io::split(far);
+        let mut reader = BufReader::new(read);
+        let answer = async {
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("hello line");
+            let req: serde_json::Value = serde_json::from_str(&line).expect("hello json");
+            let reply = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": {
+                    "generation": 1,
+                    "version": "0.1.23",
+                    "core": {"id": "c0ffee", "name": "fake"},
+                    "framed": true,
+                    "methods": hc::METHODS,
+                    "features": ["framed"],
+                },
+            });
+            let mut out = serde_json::to_vec(&reply).expect("reply");
+            out.push(b'\n');
+            write.write_all(&out).await.expect("write hello");
+            reader.into_inner().unsplit(write)
+        };
+        let (client, far) = tokio::join!(hc::Client::connect(near), answer);
+        (client.expect("client"), far)
+    }
+
+    #[test]
+    fn recreating_a_pane_uses_a_monotonic_attach_id_and_ignores_stale_output() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            let (client, _far) = dummy_client().await;
+            let mut app = remote_app("zsh", "zsh");
+            app.conn.client = Some(client);
+            app.terminals_ready = true;
+
+            app.attach("cc2/t1");
+            let first = app.panes.get("cc2/t1").expect("initial pane").attach;
+            assert_eq!(first, 1);
+            assert!(
+                app.panes
+                    .get("cc2/t1")
+                    .expect("initial pane")
+                    .task
+                    .is_some()
+            );
+
+            let removed = app.panes.remove("cc2/t1").expect("removed pane");
+            drop(removed);
+            app.sync_panes();
+
+            let second = app.panes.get("cc2/t1").expect("recreated pane").attach;
+            assert!(second > first, "expected {second} > {first}");
+            assert!(
+                app.panes
+                    .get("cc2/t1")
+                    .expect("recreated pane")
+                    .task
+                    .is_some()
+            );
+
+            app.handle(Msg::Output {
+                address: "cc2/t1".into(),
+                attach: first,
+                output: Some(Output::Bytes("STALE".into())),
+            });
+            app.handle(Msg::Output {
+                address: "cc2/t1".into(),
+                attach: first,
+                output: Some(Output::Closed(hc::Ending::default())),
+            });
+            assert!(
+                app.panes
+                    .get("cc2/t1")
+                    .expect("recreated pane")
+                    .task
+                    .is_some()
+            );
+
+            app.handle(Msg::Output {
+                address: "cc2/t1".into(),
+                attach: second,
+                output: Some(Output::Bytes("FRESH".into())),
+            });
+            let pane = app.panes.get("cc2/t1").expect("recreated pane");
+            let row = pane
+                .term
+                .row_text(pane.term.viewport_top())
+                .unwrap_or_default();
+            assert!(row.contains("FRESH"), "row: {row:?}");
+            assert!(!row.contains("STALE"), "row: {row:?}");
+
+            app.handle(Msg::Output {
+                address: "cc2/t1".into(),
+                attach: second,
+                output: Some(Output::Closed(hc::Ending::default())),
+            });
+            assert!(
+                app.panes
+                    .get("cc2/t1")
+                    .expect("recreated pane")
+                    .task
+                    .is_none()
+            );
+
+            tokio::task::yield_now().await;
+        });
     }
 }

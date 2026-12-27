@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -22,6 +22,7 @@ use crate::wire::{CONTROL, Codec, Frame, Incoming, Kind, read_size};
 
 pub const GENERATION: u32 = 1;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+const RESEND_CLOSE_COOLDOWN: Duration = Duration::from_millis(250);
 pub const METHODS: [&str; 19] = [
     "hello",
     "server.status",
@@ -64,28 +65,40 @@ struct State {
     abandoned: HashSet<u64>,
     streams: HashMap<u32, mpsc::UnboundedSender<Chunk>>,
     early: HashMap<u32, Vec<Chunk>>,
-    closing: HashSet<u32>,
+    closing: HashMap<u32, Instant>,
     gone: bool,
 }
 
 impl State {
-    fn deliver(&mut self, channel: u32, chunk: Chunk) {
+    fn deliver(&mut self, channel: u32, chunk: Chunk) -> bool {
         let ends = matches!(chunk, Chunk::Close(_));
-        let replied = matches!(&chunk, Chunk::Close(reason) if reason.is_empty())
-            && self.closing.remove(&channel);
+        let closed = ends && self.closing.remove(&channel).is_some();
         match self.streams.get(&channel) {
             Some(stream) => {
                 let _ = stream.send(chunk);
                 if ends {
                     self.streams.remove(&channel);
                 }
+                false
             }
-            None if replied => {}
-            None => self.early.entry(channel).or_default().push(chunk),
+            None if closed => false,
+            None => {
+                if let Some(last_sent) = self.closing.get_mut(&channel) {
+                    let now = Instant::now();
+                    if now.saturating_duration_since(*last_sent) >= RESEND_CLOSE_COOLDOWN {
+                        *last_sent = now;
+                        return true;
+                    }
+                    return false;
+                }
+                self.early.entry(channel).or_default().push(chunk);
+                false
+            }
         }
     }
 
     fn claim(&mut self, channel: u32) -> mpsc::UnboundedReceiver<Chunk> {
+        self.closing.remove(&channel);
         let (stream, chunks) = mpsc::unbounded_channel();
         let mut closed = false;
         for chunk in self.early.remove(&channel).unwrap_or_default() {
@@ -124,7 +137,17 @@ impl Inner {
     }
 
     fn close(&self, channel: u32) -> Result<(), HcError> {
-        self.state().closing.insert(channel);
+        let stream = {
+            let mut state = self.state();
+            state.early.remove(&channel);
+            if !state.gone {
+                state.closing.insert(channel, Instant::now());
+            }
+            state.streams.remove(&channel)
+        };
+        if let Some(stream) = stream {
+            let _ = stream.send(Chunk::Close(Bytes::new()));
+        }
         self.send(Frame::new(channel, Kind::Close, Bytes::new()))
     }
 }
@@ -445,7 +468,10 @@ fn route(inner: &Inner, frame: Frame) {
         },
         _ => return,
     };
-    inner.state().deliver(frame.channel, chunk);
+    let resend_close = inner.state().deliver(frame.channel, chunk);
+    if resend_close {
+        let _ = inner.send(Frame::new(frame.channel, Kind::Close, Bytes::new()));
+    }
 }
 
 fn reply(inner: &Inner, payload: &[u8]) {

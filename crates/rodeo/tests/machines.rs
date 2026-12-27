@@ -1,7 +1,7 @@
 mod common;
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -990,5 +990,212 @@ fn the_prefix_bar_names_the_machines_key() {
             );
             assert_eq!(bar.contains("machines"), shown, "{bar}");
         }
+    });
+}
+
+fn killable_via(h: &Harness, block: &Path, pids: &Path) -> String {
+    let mut env_cmd = vec!["env".to_owned(), "-i".to_owned()];
+    for (key, value) in h.core.env().iter() {
+        if key != "HC_SESSION" {
+            env_cmd.push(format!(
+                "{}={}",
+                key.to_string_lossy(),
+                value.to_string_lossy()
+            ));
+        }
+    }
+    env_cmd.push("sh".to_owned());
+    env_cmd.push("-c".to_owned());
+    let env_line = env_cmd
+        .iter()
+        .map(|part| format!("'{}'", part.replace('\'', r"'\''")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let script = h.core.root().join("via-box.sh");
+    let block_q = block.display().to_string().replace('\'', r"'\''");
+    let pids_q = pids.display().to_string().replace('\'', r"'\''");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nif [ -f '{block_q}' ]; then\n  exit 1\nfi\nprintf '%s\\n' \"$$\" >> '{pids_q}'\nexec {env_line} \"$@\"\n"
+        ),
+    )
+    .expect("via wrapper script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod via wrapper");
+    format!("'{}'", script.display().to_string().replace('\'', r"'\''"))
+}
+
+fn kill_via_pids(pids: &Path, killed: &mut BTreeSet<String>) {
+    let Ok(content) = std::fs::read_to_string(pids) else {
+        return;
+    };
+    for line in content.lines() {
+        let pid = line.trim();
+        if pid.is_empty() || !killed.insert(pid.to_owned()) {
+            continue;
+        }
+        let _ = Command::new("pkill")
+            .args(["-KILL", "-P", pid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = Command::new("kill")
+            .args(["-KILL", pid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn add_killable_box(h: &Harness, block: &Path, pids: &Path) -> Second {
+    hc(h, SECOND, &["server", "start"]);
+    let line = killable_via(h, block, pids);
+    hc(
+        h,
+        "t",
+        &[
+            "machine",
+            "add",
+            "--via",
+            &line,
+            "--session",
+            SECOND,
+            "--name",
+            "box",
+        ],
+    );
+    Second {
+        env: h.core.env().clone(),
+        bin: h.core.bin().to_path_buf(),
+        name: "box".to_owned(),
+        session: SECOND.to_owned(),
+    }
+}
+
+async fn reconnect_box_cycle(
+    h: &mut Harness,
+    block: &Path,
+    pids: &Path,
+    killed: &RefCell<BTreeSet<String>>,
+    box_space: &str,
+    address: &str,
+    cycle: usize,
+) -> u64 {
+    std::fs::write(block, b"1").expect("block file");
+    kill_via_pids(pids, &mut killed.borrow_mut());
+    h.until(&format!("box disconnects (cycle {cycle})"), |h| {
+        kill_via_pids(pids, &mut killed.borrow_mut());
+        !h.app()
+            .machines
+            .get(Some("box"))
+            .is_some_and(rodeo::machines::Machine::is_connected)
+            && !h.app().panes.contains(address)
+    })
+    .await;
+
+    std::fs::remove_file(block).expect("remove block file");
+    h.outside
+        .machine_connect("box")
+        .await
+        .expect("reconnect box");
+    h.until(&format!("box reattaches (cycle {cycle})"), |h| {
+        h.app()
+            .machines
+            .get(Some("box"))
+            .is_some_and(|m| m.is_connected() && m.slot.is_ready())
+            && h.app()
+                .panes
+                .get(address)
+                .is_some_and(|p| p.link == rodeo::panes::Link::Attached)
+    })
+    .await;
+    let attach = h.app().panes.get(address).expect("reattached pane").attach;
+    h.app_mut().focus_space(box_space);
+    h.until("focus on remote pane", |h| {
+        h.focused_address().as_deref() == Some(address)
+    })
+    .await;
+    attach
+}
+
+#[test]
+fn remote_reconnect_does_not_duplicate_terminal_output() {
+    run(|| async {
+        let mut h = Harness::start().await;
+        h.ready().await;
+
+        let block = h.core.root().join("via-box.block");
+        let pids = h.core.root().join("via-box.pids");
+        let _second = add_killable_box(&h, &block, &pids);
+
+        h.until("the box doc", |h| {
+            h.app()
+                .machines
+                .get(Some("box"))
+                .is_some_and(|m| m.is_connected() && m.slot.is_ready())
+        })
+        .await;
+
+        let (x, y) = machine_row(&mut h, Some("box"));
+        h.click(x, y).await;
+        h.until("the footer names box", |h| {
+            h.screen().contains(" new · box")
+        })
+        .await;
+        h.prefix_char('c').await;
+        h.press(KeyCode::Enter, KeyModifiers::NONE).await;
+        h.until("a workspace on box", |h| {
+            spaces_on(h, Some("box")).len() == 1
+        })
+        .await;
+        let box_space = spaces_on(&h, Some("box"))[0].0.clone();
+        h.until("remote shell attached", |h| {
+            let Some(address) = h.focused_address() else {
+                return false;
+            };
+            address.starts_with("box/")
+                && h.app()
+                    .panes
+                    .get(&address)
+                    .is_some_and(|p| p.link == rodeo::panes::Link::Attached)
+                && h.pane_text(&address).contains('$')
+        })
+        .await;
+        let address = h.focused_address().expect("focused remote address");
+        let mut prev_attach = h.app().panes.get(&address).expect("remote pane").attach;
+
+        let killed = RefCell::new(BTreeSet::new());
+        for cycle in 0..2 {
+            let next_attach =
+                reconnect_box_cycle(&mut h, &block, &pids, &killed, &box_space, &address, cycle)
+                    .await;
+            assert!(
+                next_attach > prev_attach,
+                "expected monotonic attach id on cycle {cycle}: {next_attach} > {prev_attach}"
+            );
+            prev_attach = next_attach;
+        }
+
+        h.typed("printf 'MARKER_%s\\n' 987654\r").await;
+        h.until("remote command output", |h| {
+            h.pane_text(&address).contains("MARKER_987654")
+        })
+        .await;
+        h.settle().await;
+
+        let text = h.pane_text(&address);
+        assert_eq!(
+            text.matches("printf 'MARKER_%s\\n' 987654").count(),
+            1,
+            "echoed command should appear once without duplicate characters:\n{text}"
+        );
+        assert_eq!(
+            text.matches("MARKER_987654").count(),
+            1,
+            "command output should appear once without duplicate lines:\n{text}"
+        );
     });
 }
