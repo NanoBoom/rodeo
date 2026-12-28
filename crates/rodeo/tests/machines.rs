@@ -89,14 +89,13 @@ impl Drop for Second {
     }
 }
 
-fn add_core(h: &Harness, name: &str, session: &str, temp: bool) -> Second {
+fn add_core_with_via(h: &Harness, name: &str, session: &str, temp: bool, via: &str) -> Second {
     hc(h, session, &["server", "start"]);
-    let line = via(h);
     let mut args = vec![
         "machine",
         "add",
         "--via",
-        &line,
+        via,
         "--session",
         session,
         "--name",
@@ -112,6 +111,10 @@ fn add_core(h: &Harness, name: &str, session: &str, temp: bool) -> Second {
         name: name.to_owned(),
         session: session.to_owned(),
     }
+}
+
+fn add_core(h: &Harness, name: &str, session: &str, temp: bool) -> Second {
+    add_core_with_via(h, name, session, temp, &via(h))
 }
 
 fn add_box(h: &Harness) -> Second {
@@ -994,23 +997,7 @@ fn the_prefix_bar_names_the_machines_key() {
 }
 
 fn killable_via(h: &Harness, block: &Path, pids: &Path) -> String {
-    let mut env_cmd = vec!["env".to_owned(), "-i".to_owned()];
-    for (key, value) in h.core.env().iter() {
-        if key != "HC_SESSION" {
-            env_cmd.push(format!(
-                "{}={}",
-                key.to_string_lossy(),
-                value.to_string_lossy()
-            ));
-        }
-    }
-    env_cmd.push("sh".to_owned());
-    env_cmd.push("-c".to_owned());
-    let env_line = env_cmd
-        .iter()
-        .map(|part| format!("'{}'", part.replace('\'', r"'\''")))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let env_line = via(h);
     let script = h.core.root().join("via-box.sh");
     let block_q = block.display().to_string().replace('\'', r"'\''");
     let pids_q = pids.display().to_string().replace('\'', r"'\''");
@@ -1051,28 +1038,8 @@ fn kill_via_pids(pids: &Path, killed: &mut BTreeSet<String>) {
 }
 
 fn add_killable_box(h: &Harness, block: &Path, pids: &Path) -> Second {
-    hc(h, SECOND, &["server", "start"]);
     let line = killable_via(h, block, pids);
-    hc(
-        h,
-        "t",
-        &[
-            "machine",
-            "add",
-            "--via",
-            &line,
-            "--session",
-            SECOND,
-            "--name",
-            "box",
-        ],
-    );
-    Second {
-        env: h.core.env().clone(),
-        bin: h.core.bin().to_path_buf(),
-        name: "box".to_owned(),
-        session: SECOND.to_owned(),
-    }
+    add_core_with_via(h, "box", SECOND, false, &line)
 }
 
 async fn reconnect_box_cycle(

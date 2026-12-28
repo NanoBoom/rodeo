@@ -141,7 +141,7 @@ pub struct App {
     pub status: extras::Status,
     pub popup: Option<crate::popup::Popup>,
     pub popup_seq: u64,
-    pub attach_seq: u64,
+    attach_seq: u64,
     pub links: crate::links::Links,
     pub tx: UnboundedSender<Msg>,
     pub quit: bool,

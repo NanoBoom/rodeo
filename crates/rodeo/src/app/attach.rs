@@ -61,10 +61,7 @@ impl App {
         let wanted: Vec<String> = self.machines.panes().filter_map(|p| p.address()).collect();
         let keep: HashSet<&String> = wanted.iter().collect();
         for address in self.panes.addresses() {
-            if !keep.contains(&address)
-                && let Some(mut pane) = self.panes.remove(&address)
-            {
-                pane.detach();
+            if !keep.contains(&address) && self.panes.remove(&address).is_some() {
                 if self
                     .view
                     .copy
@@ -147,11 +144,11 @@ impl App {
     }
 
     pub fn reattach(&mut self, address: &str) {
-        if let Some(pane) = self.panes.get_mut(address)
-            && !matches!(pane.link, Link::Attached | Link::Attaching)
+        if self
+            .panes
+            .get(address)
+            .is_some_and(|pane| !pane.link.is_live())
         {
-            pane.detach();
-            pane.link = Link::Idle;
             self.attach(address);
         }
     }
@@ -175,8 +172,6 @@ impl App {
         }
         self.attach_seq += 1;
         let attach = self.attach_seq;
-        pane.attach = attach;
-        pane.link = Link::Attaching;
         let request = AttachOptions {
             history: HISTORY,
             resumed: !pane.shown,
@@ -220,7 +215,7 @@ impl App {
                 }
             }
         });
-        pane.task = Some(handle.abort_handle());
+        pane.begin_attach(attach, handle.abort_handle());
     }
 
     fn attached(
@@ -252,7 +247,6 @@ impl App {
             }
             Err(error) => {
                 tracing::debug!(%address, %error, "attach failed");
-                pane.task = None;
                 pane.end(if error.is_not_found() || error.is_finished() {
                     Link::Ended(error.kind().unwrap_or("finished").to_owned())
                 } else if error.is_unavailable() {
@@ -290,12 +284,8 @@ impl App {
             }
             Some(Output::Resize { .. }) => {}
             Some(Output::Closed(ending)) => {
-                pane.task = None;
-                pane.writer = None;
-                pane.led = None;
-                pane.focus_sent = None;
                 if ending.is_detach() {
-                    pane.link = Link::Idle;
+                    pane.end(Link::Idle);
                     return;
                 }
                 let reason = ending.reason.clone().unwrap_or_default();
@@ -306,11 +296,7 @@ impl App {
                     pane.end(Link::Lost(reason));
                 }
             }
-            None => {
-                pane.task = None;
-                pane.writer = None;
-                pane.link = Link::Idle;
-            }
+            None => pane.end(Link::Idle),
         }
     }
 
@@ -759,12 +745,18 @@ mod tests {
                 app.panes
                     .get("cc2/t1")
                     .expect("initial pane")
-                    .task
+                    .task_handle()
                     .is_some()
             );
 
             let removed = app.panes.remove("cc2/t1").expect("removed pane");
+            let first_task = removed.task_handle().expect("initial attach task").clone();
             drop(removed);
+            tokio::task::yield_now().await;
+            assert!(
+                first_task.is_finished(),
+                "dropping a pane should abort its attach task"
+            );
             app.sync_panes();
 
             let second = app.panes.get("cc2/t1").expect("recreated pane").attach;
@@ -773,7 +765,7 @@ mod tests {
                 app.panes
                     .get("cc2/t1")
                     .expect("recreated pane")
-                    .task
+                    .task_handle()
                     .is_some()
             );
 
@@ -791,7 +783,7 @@ mod tests {
                 app.panes
                     .get("cc2/t1")
                     .expect("recreated pane")
-                    .task
+                    .task_handle()
                     .is_some()
             );
 
@@ -817,11 +809,63 @@ mod tests {
                 app.panes
                     .get("cc2/t1")
                     .expect("recreated pane")
-                    .task
+                    .task_handle()
                     .is_none()
             );
 
             tokio::task::yield_now().await;
+        });
+    }
+
+    #[test]
+    fn disconnected_resets_attach_and_ignores_stale_output() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            let (client, _far) = dummy_client().await;
+            let mut app = remote_app("zsh", "zsh");
+            app.conn.client = Some(client);
+            app.terminals_ready = true;
+
+            app.attach("cc2/t1");
+            let pane = app.panes.get("cc2/t1").expect("attached pane");
+            let old_attach = pane.attach;
+            let old_task = pane.task_handle().expect("attach task").clone();
+            assert_ne!(old_attach, 0);
+
+            app.disconnected("lost hc");
+            tokio::task::yield_now().await;
+            assert!(old_task.is_finished(), "disconnected aborts attach task");
+
+            let pane = app.panes.get("cc2/t1").expect("detached pane");
+            assert_eq!(pane.attach, 0);
+            assert_eq!(pane.link, Link::Idle);
+            assert!(pane.task_handle().is_none());
+
+            app.handle(Msg::Output {
+                address: "cc2/t1".into(),
+                attach: old_attach,
+                output: Some(Output::Bytes("STALE_AFTER_DISCONNECT".into())),
+            });
+            app.handle(Msg::Output {
+                address: "cc2/t1".into(),
+                attach: old_attach,
+                output: Some(Output::Closed(hc::Ending {
+                    reason: Some("lost".into()),
+                    ..hc::Ending::default()
+                })),
+            });
+
+            let pane = app.panes.get("cc2/t1").expect("detached pane");
+            assert_eq!(pane.link, Link::Idle);
+            let row = pane
+                .term
+                .row_text(pane.term.viewport_top())
+                .unwrap_or_default();
+            assert!(!row.contains("STALE_AFTER_DISCONNECT"), "row: {row:?}");
         });
     }
 }

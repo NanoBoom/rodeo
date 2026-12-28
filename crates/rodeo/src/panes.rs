@@ -27,7 +27,7 @@ pub struct Pane {
     queued: Vec<u8>,
     pub term: Terminal,
     pub writer: Option<hc::AttachWriter>,
-    pub task: Option<tokio::task::AbortHandle>,
+    task: Option<tokio::task::AbortHandle>,
     pub link: Link,
     pub attach: u64,
     pub size: (u16, u16),
@@ -102,6 +102,19 @@ impl Pane {
         &self.queued
     }
 
+    #[cfg(test)]
+    pub(crate) fn task_handle(&self) -> Option<&tokio::task::AbortHandle> {
+        self.task.as_ref()
+    }
+
+    pub fn begin_attach(&mut self, attach: u64, task: tokio::task::AbortHandle) {
+        if let Some(old) = self.task.replace(task) {
+            old.abort();
+        }
+        self.attach = attach;
+        self.link = Link::Attaching;
+    }
+
     pub fn connect(&mut self, writer: hc::AttachWriter) {
         let queued = std::mem::take(&mut self.queued);
         if !queued.is_empty()
@@ -114,6 +127,11 @@ impl Pane {
     }
 
     pub fn end(&mut self, link: Link) {
+        self.task = None;
+        self.writer = None;
+        self.attach = 0;
+        self.led = None;
+        self.focus_sent = None;
         self.queued.clear();
         self.link = link;
     }
@@ -169,8 +187,10 @@ impl Pane {
         if let Some(writer) = self.writer.take() {
             let _ = writer.close();
         }
+        self.attach = 0;
         self.led = None;
         self.focus_sent = None;
+        self.link = Link::Idle;
     }
 }
 

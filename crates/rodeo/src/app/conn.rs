@@ -3,7 +3,6 @@ use std::time::{Duration, Instant};
 use hc::{Change, Filter, Notice, Update};
 
 use super::{App, Msg};
-use crate::panes::Link;
 
 const FIRST_RETRY: Duration = Duration::from_millis(250);
 const LAST_RETRY: Duration = Duration::from_secs(5);
@@ -226,7 +225,6 @@ impl App {
         self.terminals_ready = false;
         for pane in self.panes.iter_mut() {
             pane.detach();
-            pane.link = Link::Idle;
         }
         self.adopting.clear();
         self.checking.clear();

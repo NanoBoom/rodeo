@@ -23,6 +23,7 @@ use crate::wire::{CONTROL, Codec, Frame, Incoming, Kind, read_size};
 pub const GENERATION: u32 = 1;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const RESEND_CLOSE_COOLDOWN: Duration = Duration::from_millis(250);
+const MAX_CLOSING: usize = 1024;
 pub const METHODS: [&str; 19] = [
     "hello",
     "server.status",
@@ -59,54 +60,95 @@ struct Pending {
     opens: bool,
 }
 
+enum Channel {
+    Early(Vec<Chunk>),
+    Open(mpsc::UnboundedSender<Chunk>),
+    Closing { last_close: Instant },
+}
+
 #[derive(Default)]
 struct State {
     pending: HashMap<u64, Pending>,
     abandoned: HashSet<u64>,
-    streams: HashMap<u32, mpsc::UnboundedSender<Chunk>>,
-    early: HashMap<u32, Vec<Chunk>>,
-    closing: HashMap<u32, Instant>,
+    channels: HashMap<u32, Channel>,
     gone: bool,
 }
 
 impl State {
+    fn insert_closing(&mut self, channel: u32, now: Instant) {
+        if !matches!(self.channels.get(&channel), Some(Channel::Closing { .. })) {
+            let mut closing = 0usize;
+            let mut oldest: Option<(u32, Instant)> = None;
+            for (&id, entry) in &self.channels {
+                if let Channel::Closing { last_close } = entry {
+                    closing += 1;
+                    if oldest.is_none_or(|(_, at)| *last_close < at) {
+                        oldest = Some((id, *last_close));
+                    }
+                }
+            }
+            if closing >= MAX_CLOSING
+                && let Some((evict, _)) = oldest
+            {
+                self.channels.remove(&evict);
+            }
+        }
+        self.channels
+            .insert(channel, Channel::Closing { last_close: now });
+    }
+
     fn deliver(&mut self, channel: u32, chunk: Chunk) -> bool {
         let ends = matches!(chunk, Chunk::Close(_));
-        let closed = ends && self.closing.remove(&channel).is_some();
-        match self.streams.get(&channel) {
-            Some(stream) => {
+        match self.channels.get_mut(&channel) {
+            Some(Channel::Open(stream)) => {
                 let _ = stream.send(chunk);
                 if ends {
-                    self.streams.remove(&channel);
+                    self.channels.remove(&channel);
                 }
                 false
             }
-            None if closed => false,
-            None => {
-                if let Some(last_sent) = self.closing.get_mut(&channel) {
-                    let now = Instant::now();
-                    if now.saturating_duration_since(*last_sent) >= RESEND_CLOSE_COOLDOWN {
-                        *last_sent = now;
-                        return true;
-                    }
+            Some(Channel::Closing { last_close }) => {
+                if ends {
+                    self.channels.remove(&channel);
                     return false;
                 }
-                self.early.entry(channel).or_default().push(chunk);
+                let now = Instant::now();
+                if now.saturating_duration_since(*last_close) >= RESEND_CLOSE_COOLDOWN {
+                    *last_close = now;
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(Channel::Early(chunks)) => {
+                chunks.push(chunk);
                 false
+            }
+            None => {
+                if self.pending.values().any(|p| p.opens) {
+                    self.channels.insert(channel, Channel::Early(vec![chunk]));
+                    false
+                } else if !self.abandoned.is_empty() || ends {
+                    false
+                } else {
+                    self.insert_closing(channel, Instant::now());
+                    true
+                }
             }
         }
     }
 
     fn claim(&mut self, channel: u32) -> mpsc::UnboundedReceiver<Chunk> {
-        self.closing.remove(&channel);
         let (stream, chunks) = mpsc::unbounded_channel();
         let mut closed = false;
-        for chunk in self.early.remove(&channel).unwrap_or_default() {
-            closed |= matches!(chunk, Chunk::Close(_));
-            let _ = stream.send(chunk);
+        if let Some(Channel::Early(early)) = self.channels.remove(&channel) {
+            for chunk in early {
+                closed |= matches!(chunk, Chunk::Close(_));
+                let _ = stream.send(chunk);
+            }
         }
         if !closed {
-            self.streams.insert(channel, stream);
+            self.channels.insert(channel, Channel::Open(stream));
         }
         chunks
     }
@@ -136,16 +178,24 @@ impl Inner {
         }
     }
 
+    /// Close a stream channel locally and on `hc`.
+    ///
+    /// Synthesizes a local `Chunk::Close` so open readers terminate immediately without
+    /// waiting for `hc`, and keeps the channel in `Closing` so frames from a resurrected
+    /// remote `hc` channel are dropped and met with a cooldown-throttled `CLOSE`.
     fn close(&self, channel: u32) -> Result<(), HcError> {
-        let stream = {
+        let open = {
             let mut state = self.state();
-            state.early.remove(&channel);
+            let removed = state.channels.remove(&channel);
             if !state.gone {
-                state.closing.insert(channel, Instant::now());
+                state.insert_closing(channel, Instant::now());
             }
-            state.streams.remove(&channel)
+            match removed {
+                Some(Channel::Open(stream)) => Some(stream),
+                _ => None,
+            }
         };
-        if let Some(stream) = stream {
+        if let Some(stream) = open {
             let _ = stream.send(Chunk::Close(Bytes::new()));
         }
         self.send(Frame::new(channel, Kind::Close, Bytes::new()))
@@ -439,18 +489,16 @@ async fn read_frames<R: AsyncRead + Unpin>(mut frames: FramedRead<R, Codec>, inn
     while let Some(Ok(Incoming::Frame(frame))) = frames.next().await {
         route(&inner, frame);
     }
-    let (pending, streams) = {
+    let (pending, channels) = {
         let mut state = inner.state();
         state.gone = true;
-        state.early.clear();
         state.abandoned.clear();
-        state.closing.clear();
         (
             std::mem::take(&mut state.pending),
-            std::mem::take(&mut state.streams),
+            std::mem::take(&mut state.channels),
         )
     };
-    drop(streams);
+    drop(channels);
     for (_, waiting) in pending {
         let _ = waiting.reply.send(Err(HcError::Closed));
     }
@@ -486,7 +534,6 @@ fn reply(inner: &Inner, payload: &[u8]) {
         if let Ok(result) = outcome(response)
             && let Some(channel) = channel_of(&result)
         {
-            let _ = state.claim(channel);
             drop(state);
             let _ = inner.close(channel);
         }
@@ -571,5 +618,40 @@ mod tests {
             check(&hello(&METHODS[..18], 1)),
             Err(Mismatch::Methods(vec!["machine.connect".into()]))
         );
+    }
+
+    #[test]
+    fn closing_channels_are_bounded_by_evicting_oldest() {
+        let mut state = State::default();
+        let base = Instant::now();
+        let (open_tx, _open_rx) = mpsc::unbounded_channel();
+        state.channels.insert(99_999, Channel::Open(open_tx));
+
+        let cap = u32::try_from(MAX_CLOSING).unwrap();
+        for i in 0..cap {
+            state.insert_closing(i + 1, base + Duration::from_millis(u64::from(i)));
+        }
+        let extra = cap + 1;
+        state.insert_closing(extra, base + Duration::from_millis(u64::from(extra)));
+
+        assert!(!state.channels.contains_key(&1));
+        assert!(matches!(
+            state.channels.get(&2),
+            Some(Channel::Closing { .. })
+        ));
+        assert!(matches!(
+            state.channels.get(&extra),
+            Some(Channel::Closing { .. })
+        ));
+        assert!(matches!(
+            state.channels.get(&99_999),
+            Some(Channel::Open(_))
+        ));
+        let closing_count = state
+            .channels
+            .values()
+            .filter(|c| matches!(c, Channel::Closing { .. }))
+            .count();
+        assert_eq!(closing_count, MAX_CLOSING);
     }
 }

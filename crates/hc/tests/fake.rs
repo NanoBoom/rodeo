@@ -396,6 +396,17 @@ async fn an_attach_given_up_on_is_closed_when_its_reply_comes() {
     .await;
     let close = fake.frame().await;
     assert_eq!((close.channel, close.kind), (11, CLOSE));
+    let (got, ()) = tokio::join!(client.call::<Value>("server.status", json!({})), async {
+        let next = fake.frame().await;
+        assert_eq!(
+            (next.channel, next.kind),
+            (0, DATA),
+            "no duplicate CLOSE for abandoned attach: {next:?}"
+        );
+        let request: Value = serde_json::from_slice(&next.payload).unwrap();
+        fake.reply(&request, json!(true)).await;
+    });
+    assert_eq!(got.expect("status"), json!(true));
 }
 
 #[tokio::test]
@@ -486,6 +497,24 @@ async fn data_on_a_closed_channel_is_dropped_and_resends_close() {
 
     let mut fresh = attached(&client, &mut fake, 7, false).await;
     fake.send(7, DATA, b"fresh").await;
+    assert_eq!(fresh.next().await, Some(Output::Bytes("fresh".into())));
+}
+
+#[tokio::test]
+async fn unexpected_data_on_unknown_channel_is_dropped_and_closes() {
+    let (client, mut fake) = connect(&[]).await;
+
+    fake.send(12, DATA, b"stale").await;
+    let close = fake.frame().await;
+    assert_eq!(
+        (close.channel, close.kind, close.payload.len()),
+        (12, CLOSE, 0)
+    );
+
+    fake.send(12, DATA, b"stale-again").await;
+
+    let mut fresh = attached(&client, &mut fake, 12, false).await;
+    fake.send(12, DATA, b"fresh").await;
     assert_eq!(fresh.next().await, Some(Output::Bytes("fresh".into())));
 }
 

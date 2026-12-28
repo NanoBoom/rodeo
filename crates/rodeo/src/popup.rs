@@ -444,11 +444,7 @@ impl App {
             }
         });
         if let Some(pane) = self.popup_pane(seq) {
-            if let Some(old) = pane.task.replace(handle.abort_handle()) {
-                old.abort();
-            }
-        } else {
-            handle.abort();
+            pane.begin_attach(0, handle.abort_handle());
         }
     }
 
@@ -464,8 +460,7 @@ impl App {
             let _ = writer.close();
             return;
         };
-        pane.writer = Some(writer);
-        pane.link = Link::Attached;
+        pane.connect(writer);
         pane.led = Some(pane.size);
         pane.reply();
         pane.focus(true);
@@ -488,16 +483,12 @@ impl App {
             }
             Some(Output::Resize { .. }) => {}
             Some(Output::Closed(ending)) => {
-                pane.task = None;
                 if let Some(popup) = self.popup.as_mut() {
                     popup.exit = ending.exit_code;
                 }
                 self.close_popup(seq);
             }
-            None => {
-                pane.task = None;
-                self.close_popup(seq);
-            }
+            None => self.close_popup(seq),
         }
     }
 
